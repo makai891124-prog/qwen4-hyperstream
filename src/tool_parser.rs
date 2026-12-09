@@ -294,10 +294,13 @@ fn try_parse_qwen4_xml_call(block: &str, idx: &mut usize) -> Option<OpenAiToolCa
         };
         let key = after_p[..k_end].trim();
         let after_k = &after_p[k_end + 1..];
-        let Some(v_end) = after_k.find("</parameter>") else {
-            break;
+        let (val_str, next_cur) = match after_k.find("</parameter>") {
+            Some(v_end) => (
+                after_k[..v_end].trim(),
+                &after_k[v_end + "</parameter>".len()..],
+            ),
+            None => (after_k.trim(), ""),
         };
-        let val_str = after_k[..v_end].trim();
         let val = match val_str {
             "True" | "true" => Value::Bool(true),
             "False" | "false" => Value::Bool(false),
@@ -306,7 +309,7 @@ fn try_parse_qwen4_xml_call(block: &str, idx: &mut usize) -> Option<OpenAiToolCa
                 .unwrap_or_else(|_| Value::String(val_str.to_string())),
         };
         args.insert(key.to_string(), val);
-        cursor = &after_k[v_end + "</parameter>".len()..];
+        cursor = next_cur;
     }
 
     *idx += 1;

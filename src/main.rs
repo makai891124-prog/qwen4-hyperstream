@@ -527,8 +527,9 @@ async fn chat_completions_handler(
         let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let st_clone = st.clone();
         let tok_clone = tok.clone();
-        tokio::spawn(async move {
-            let mut eng = st_clone.engine.lock().await;
+        let is_qwen4 = st.is_qwen4;
+        tokio::task::spawn_blocking(move || {
+            let mut eng = st_clone.engine.blocking_lock();
             eng.reset();
             eng.limits_mut().temperature = temp;
             eng.limits_mut().top_p = top_p;
@@ -552,9 +553,16 @@ async fn chat_completions_handler(
                     break;
                 }
                 gen_ids.push(next_tok);
-                let full_text = tok_clone.decode(&gen_ids, true).unwrap_or_default();
-                let delta = full_text[prev_text.len()..].to_string();
-                prev_text = full_text.clone();
+                let full_text = tok_clone.decode(&gen_ids, !is_qwen4).unwrap_or_default();
+                let clean_full = full_text
+                    .replace("<|im_end|>", "")
+                    .replace("<|endoftext|>", "");
+                let delta = if clean_full.len() >= prev_text.len() && clean_full.is_char_boundary(prev_text.len()) {
+                    clean_full[prev_text.len()..].to_string()
+                } else {
+                    String::new()
+                };
+                prev_text = clean_full;
 
                 if !delta.is_empty() {
                     let chunk = json!({

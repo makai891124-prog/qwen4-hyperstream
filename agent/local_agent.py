@@ -64,7 +64,7 @@ def run_agent_task(
             messages=messages,
             tools=OPENAI_TOOL_SCHEMAS,
             temperature=temperature,
-            max_tokens=384,
+            max_tokens=1024,
         )
         choice = resp.choices[0]
         msg = choice.message

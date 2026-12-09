@@ -73,6 +73,8 @@ See [FEASIBILITY_ANALYSIS.md](FEASIBILITY_ANALYSIS.md) for the complete byte-lev
 
 ## Quick Start
 
+> For the complete step-by-step operational manual, tuning guide, real 4-scenario Agent showcase, API reference, and troubleshooting checklist, see **[USAGE_GUIDE.md](USAGE_GUIDE.md)** (Chinese).
+
 ### 1. Build (Windows + VS 2022 BuildTools + CUDA 12.1+)
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_cuda.ps1
