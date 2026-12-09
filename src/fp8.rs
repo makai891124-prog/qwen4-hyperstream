@@ -134,6 +134,51 @@ pub fn dequantize_fp8_block_to_bf16(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn cvt_fp8_e4m3fn_8_to_f32_avx2(ptr: *const u8) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+
+    // Load 8 FP8 bytes -> zero-extend to 8 x i32 in a single vector instruction
+    let raw64 = _mm_loadl_epi64(ptr as *const __m128i);
+    let v = _mm256_cvtepu8_epi32(raw64);
+
+    let sign_mask = _mm256_set1_epi32(0x80);
+    let mag_mask = _mm256_set1_epi32(0x7F);
+    let sign_f32 = _mm256_slli_epi32(_mm256_and_si256(v, sign_mask), 24);
+    let em = _mm256_and_si256(v, mag_mask);
+
+    // Normal E4M3FN (em in 8..=126): f32_bits = sign | ((em << 20) + (120 << 23))
+    let exp_bias = _mm256_set1_epi32(120 << 23);
+    let norm_bits = _mm256_or_si256(sign_f32, _mm256_add_epi32(_mm256_slli_epi32(em, 20), exp_bias));
+    let norm_f = _mm256_castsi256_ps(norm_bits);
+
+    // Subnormal & zero (em in 0..=7): (-1)^s * em * 2^(-9)
+    let sub_mag = _mm256_mul_ps(_mm256_cvtepi32_ps(em), _mm256_set1_ps(1.0f32 / 512.0f32));
+    let sub_f = _mm256_or_ps(sub_mag, _mm256_castsi256_ps(sign_f32));
+
+    // Blend subnormal (em < 8) vs normal, and sanitize NaN (em == 0x7F) to 0.0
+    let is_sub = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), em));
+    let val = _mm256_blendv_ps(norm_f, sub_f, is_sub);
+    let is_nan = _mm256_castsi256_ps(_mm256_cmpeq_epi32(em, mag_mask));
+    _mm256_andnot_ps(is_nan, val)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let shuf2 = _mm_movehl_ps(s2, s2);
+    _mm_cvtss_f32(_mm_add_ss(s2, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn dot_fp8_block_avx2(w_row: &[u8], x: &[f32], s_row: &[f32], block_c: usize, lut: &[f32; 256]) -> f32 {
     use std::arch::x86_64::*;
 
@@ -147,44 +192,32 @@ unsafe fn dot_fp8_block_avx2(w_row: &[u8], x: &[f32], s_row: &[f32], block_c: us
         let end = (c + block_c).min(cols);
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
         let mut j = c;
+        let wp = w_row.as_ptr();
+        let xp = x.as_ptr();
 
-        while j + 16 <= end {
-            let b = w_row.as_ptr().add(j);
-            let w0 = _mm256_set_ps(
-                *lut.get_unchecked(*b.add(7) as usize),
-                *lut.get_unchecked(*b.add(6) as usize),
-                *lut.get_unchecked(*b.add(5) as usize),
-                *lut.get_unchecked(*b.add(4) as usize),
-                *lut.get_unchecked(*b.add(3) as usize),
-                *lut.get_unchecked(*b.add(2) as usize),
-                *lut.get_unchecked(*b.add(1) as usize),
-                *lut.get_unchecked(*b.add(0) as usize),
-            );
-            let w1 = _mm256_set_ps(
-                *lut.get_unchecked(*b.add(15) as usize),
-                *lut.get_unchecked(*b.add(14) as usize),
-                *lut.get_unchecked(*b.add(13) as usize),
-                *lut.get_unchecked(*b.add(12) as usize),
-                *lut.get_unchecked(*b.add(11) as usize),
-                *lut.get_unchecked(*b.add(10) as usize),
-                *lut.get_unchecked(*b.add(9) as usize),
-                *lut.get_unchecked(*b.add(8) as usize),
-            );
-            let x0 = _mm256_loadu_ps(x.as_ptr().add(j));
-            let x1 = _mm256_loadu_ps(x.as_ptr().add(j + 8));
-            acc0 = _mm256_fmadd_ps(w0, x0, acc0);
-            acc1 = _mm256_fmadd_ps(w1, x1, acc1);
-            j += 16;
+        // 4x unrolled pure-SIMD vector FP8 decode + FMA (32 weights per iteration, ZERO scalar LUT!)
+        while j + 32 <= end {
+            let w0 = cvt_fp8_e4m3fn_8_to_f32_avx2(wp.add(j));
+            let w1 = cvt_fp8_e4m3fn_8_to_f32_avx2(wp.add(j + 8));
+            let w2 = cvt_fp8_e4m3fn_8_to_f32_avx2(wp.add(j + 16));
+            let w3 = cvt_fp8_e4m3fn_8_to_f32_avx2(wp.add(j + 24));
+            acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(j)), acc0);
+            acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(j + 8)), acc1);
+            acc2 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xp.add(j + 16)), acc2);
+            acc3 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xp.add(j + 24)), acc3);
+            j += 32;
         }
-        let sum_vec = _mm256_add_ps(acc0, acc1);
-        let hi = _mm256_extractf128_ps(sum_vec, 1);
-        let lo = _mm256_castps256_ps128(sum_vec);
-        let s4 = _mm_add_ps(lo, hi);
-        let shuf = _mm_movehdup_ps(s4);
-        let s2 = _mm_add_ps(s4, shuf);
-        let shuf2 = _mm_movehl_ps(s2, s2);
-        let mut block_sum = _mm_cvtss_f32(_mm_add_ss(s2, shuf2));
+        while j + 8 <= end {
+            let w0 = cvt_fp8_e4m3fn_8_to_f32_avx2(wp.add(j));
+            acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(j)), acc0);
+            j += 8;
+        }
+
+        let sum_vec = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        let mut block_sum = hsum256_ps(sum_vec);
 
         while j < end {
             block_sum += *lut.get_unchecked(*w_row.get_unchecked(j) as usize) * *x.get_unchecked(j);
@@ -195,6 +228,71 @@ unsafe fn dot_fp8_block_avx2(w_row: &[u8], x: &[f32], s_row: &[f32], block_c: us
         sb += 1;
     }
     total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_fp8_block_4tok_avx2(
+    w_row: &[u8],
+    x0: &[f32],
+    x1: &[f32],
+    x2: &[f32],
+    x3: &[f32],
+    s_row: &[f32],
+    block_c: usize,
+    lut: &[f32; 256],
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+
+    let cols = x0.len();
+    let mut totals = [0.0f32; 4];
+    let mut c = 0usize;
+    let mut sb = 0usize;
+    let wp = w_row.as_ptr();
+    let p0 = x0.as_ptr();
+    let p1 = x1.as_ptr();
+    let p2 = x2.as_ptr();
+    let p3 = x3.as_ptr();
+
+    while c < cols {
+        let sc = *s_row.get_unchecked(sb);
+        let end = (c + block_c).min(cols);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut j = c;
+
+        // Decode each 8 FP8 weights ONCE and FMA into 4 tokens simultaneously (4x less decode & memory traffic!)
+        while j + 8 <= end {
+            let w = cvt_fp8_e4m3fn_8_to_f32_avx2(wp.add(j));
+            acc0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(p0.add(j)), acc0);
+            acc1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(p1.add(j)), acc1);
+            acc2 = _mm256_fmadd_ps(w, _mm256_loadu_ps(p2.add(j)), acc2);
+            acc3 = _mm256_fmadd_ps(w, _mm256_loadu_ps(p3.add(j)), acc3);
+            j += 8;
+        }
+
+        let mut b0 = hsum256_ps(acc0);
+        let mut b1 = hsum256_ps(acc1);
+        let mut b2 = hsum256_ps(acc2);
+        let mut b3 = hsum256_ps(acc3);
+        while j < end {
+            let wv = *lut.get_unchecked(*w_row.get_unchecked(j) as usize);
+            b0 += wv * *x0.get_unchecked(j);
+            b1 += wv * *x1.get_unchecked(j);
+            b2 += wv * *x2.get_unchecked(j);
+            b3 += wv * *x3.get_unchecked(j);
+            j += 1;
+        }
+        totals[0] += b0 * sc;
+        totals[1] += b1 * sc;
+        totals[2] += b2 * sc;
+        totals[3] += b3 * sc;
+        c = end;
+        sb += 1;
+    }
+    totals
 }
 
 #[inline]
@@ -253,12 +351,76 @@ pub fn matvec_fp8_block(
     };
 
     if parallel && rows >= 256 {
-        out.par_iter_mut().enumerate().for_each(|(r, dst)| {
-            *dst = compute_row(r);
+        // Chunk rows by 64 so 24 Rayon threads saturate DDR5 bandwidth with minimal scheduling overhead
+        out.par_chunks_mut(64).enumerate().for_each(|(chunk_idx, dst_chunk)| {
+            let base_r = chunk_idx * 64;
+            for (off, dst) in dst_chunk.iter_mut().enumerate() {
+                *dst = compute_row(base_r + off);
+            }
         });
     } else {
         for (r, dst) in out.iter_mut().enumerate() {
             *dst = compute_row(r);
+        }
+    }
+}
+
+/// Multi-token batched FP8 block-scale matrix multiplication (`outs[k] = W @ xs[k]` for all `k`).
+/// Reads every FP8 weight row ONCE into L1 cache and reuses it across all `K` tokens routed
+/// to the same MoE expert during prefill — cutting DDR5/NVMe bandwidth by up to `K`x and FP8 decode by 4x!
+pub fn matvec_fp8_block_batch(
+    weights_u8: &[u8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    block_r: usize,
+    block_c: usize,
+    xs: &[&[f32]],
+    outs: &mut [Vec<f32>],
+) {
+    let k_len = xs.len();
+    if k_len == 0 {
+        return;
+    }
+    if k_len == 1 {
+        matvec_fp8_block(weights_u8, scales, rows, cols, block_r, block_c, xs[0], &mut outs[0], false);
+        return;
+    }
+    let lut = fp8_lut();
+    let s_cols = (cols + block_c - 1) / block_c;
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    for r in 0..rows {
+        let w_row = &weights_u8[r * cols..(r + 1) * cols];
+        let sr = r / block_r;
+        let s_row = &scales[sr * s_cols..(sr + 1) * s_cols];
+        let mut k = 0usize;
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            while k + 4 <= k_len {
+                let res4 = unsafe {
+                    dot_fp8_block_4tok_avx2(w_row, xs[k], xs[k + 1], xs[k + 2], xs[k + 3], s_row, block_c, lut)
+                };
+                outs[k][r] = res4[0];
+                outs[k + 1][r] = res4[1];
+                outs[k + 2][r] = res4[2];
+                outs[k + 3][r] = res4[3];
+                k += 4;
+            }
+            while k < k_len {
+                outs[k][r] = unsafe { dot_fp8_block_avx2(w_row, xs[k], s_row, block_c, lut) };
+                k += 1;
+            }
+            continue;
+        }
+        while k < k_len {
+            outs[k][r] = dot_fp8_block_scalar(w_row, xs[k], s_row, block_c, lut);
+            k += 1;
         }
     }
 }
@@ -439,6 +601,59 @@ mod tests {
         assert_eq!(decode_e4m3fn_scalar(0x40), 2.0); // exp=8 -> 2.0
         assert_eq!(decode_e4m3fn_scalar(0x7E), 448.0); // exp=15, mant=6 -> 2^8 * 1.75 = 448.0
         assert_eq!(decode_e4m3fn_scalar(0x7F), 0.0); // NaN sanitized
+
+        // Exhaustive bit-exact verification of AVX2 bitwise FP8 converter across ALL 256 byte values!
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let bytes: Vec<u8> = (0u8..=255u8).collect();
+            let mut out = [0.0f32; 8];
+            for chunk in bytes.chunks_exact(8) {
+                unsafe {
+                    let v = cvt_fp8_e4m3fn_8_to_f32_avx2(chunk.as_ptr());
+                    std::arch::x86_64::_mm256_storeu_ps(out.as_mut_ptr(), v);
+                }
+                for (i, &b) in chunk.iter().enumerate() {
+                    let expected = decode_e4m3fn_scalar(b);
+                    assert_eq!(
+                        out[i], expected,
+                        "AVX2 bitwise FP8 mismatch at byte 0x{:02X}: got={} expected={}",
+                        b, out[i], expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_matvec_fp8_batch_avx2_matches_single() {
+        let rows = 128;
+        let cols = 256;
+        let w: Vec<u8> = (0..rows * cols).map(|i| ((i * 29 + 7) % 126) as u8).collect();
+        let scales = vec![0.25f32, 0.5]; // [1, 2] for 128x128 blocks
+        let x_vecs: Vec<Vec<f32>> = (0..7)
+            .map(|k| (0..cols).map(|i| (((i + k * 17) as f32) * 0.031).sin()).collect())
+            .collect();
+        let xs: Vec<&[f32]> = x_vecs.iter().map(|v| v.as_slice()).collect();
+        let mut batch_outs: Vec<Vec<f32>> = (0..7).map(|_| vec![0.0f32; rows]).collect();
+        matvec_fp8_block_batch(&w, &scales, rows, cols, 128, 128, &xs, &mut batch_outs);
+
+        for k in 0..7 {
+            let mut single_out = vec![0.0f32; rows];
+            matvec_fp8_block(&w, &scales, rows, cols, 128, 128, xs[k], &mut single_out, false);
+            for r in 0..rows {
+                // F32 FMA associativity differs slightly between 1-acc (batch) and 4-acc (single)
+                // when summing terms up to +/-448.0; allow 1e-4 relative to max term magnitude.
+                let tol = 1e-4 * single_out[r].abs().max(20.0);
+                assert!(
+                    (batch_outs[k][r] - single_out[r]).abs() <= tol,
+                    "tok {} row {} mismatch: batch={} single={}",
+                    k,
+                    r,
+                    batch_outs[k][r],
+                    single_out[r]
+                );
+            }
+        }
     }
 
     #[test]

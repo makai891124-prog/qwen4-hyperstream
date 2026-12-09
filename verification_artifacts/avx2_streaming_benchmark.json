@@ -1,0 +1,130 @@
+{
+  "runs": [
+    {
+      "label": "round1_warmup",
+      "chunks": 160,
+      "ttft_ms": 4440.1,
+      "total_ms": 49520.1,
+      "decode_tps": 3.54,
+      "median_inter_token_ms": 214.1,
+      "has_replacement_char": false,
+      "vram_experts": 1333,
+      "vram_hit_pct": 50.09,
+      "delta_evictions": 354,
+      "delta_promotions": 1687,
+      "delta_gpu_ms": 3619.5,
+      "delta_cpu_ms": 9101.7,
+      "delta_overlap_ms": 1986.3,
+      "avg_tps_engine": 3.74,
+      "sample_preview": "# MoE（Mixture of Experts）稀疏激活架构\n\n## 核心优势\n\n| 优势 | 说明 |\n|------|------|\n| **计算效率高** | 每次前向传播仅激活部分专家（如 Top-2/8），FLOPs 远低于同规模稠密模型 |\n| **容量与计算解耦** | 模型总参数量可以很大（知识容量大"
+    },
+    {
+      "label": "round2_warming",
+      "chunks": 180,
+      "ttft_ms": 4588.7,
+      "total_ms": 37202.0,
+      "decode_tps": 5.51,
+      "median_inter_token_ms": 170.3,
+      "has_replacement_char": false,
+      "vram_experts": 1333,
+      "vram_hit_pct": 53.54,
+      "delta_evictions": 285,
+      "delta_promotions": 285,
+      "delta_gpu_ms": 3995.7,
+      "delta_cpu_ms": 8021.4,
+      "delta_overlap_ms": 2323.6,
+      "avg_tps_engine": 4.69,
+      "sample_preview": "# AVX2 FMA 加速 FP8 矩阵向量乘法\n\n## 一、FP8 → FP32 批量转换，喂满 FMA 流水线\n\nAVX2 的 FMA 指令（`vfmadd231ps`）原生操作 **FP32**，每条指令对 256-bit 寄存器中的 **8 个 float** 执行一次乘加。FP8（E4M3/E5M2）只有 1"
+    },
+    {
+      "label": "round3_warm_steady",
+      "chunks": 180,
+      "ttft_ms": 2172.5,
+      "total_ms": 30593.9,
+      "decode_tps": 6.33,
+      "median_inter_token_ms": 156.6,
+      "has_replacement_char": false,
+      "vram_experts": 1333,
+      "vram_hit_pct": 56.82,
+      "delta_evictions": 88,
+      "delta_promotions": 88,
+      "delta_gpu_ms": 4257.9,
+      "delta_cpu_ms": 5149.8,
+      "delta_overlap_ms": 2296.9,
+      "avg_tps_engine": 5.29,
+      "sample_preview": "# 三层显存-内存-NVMe 异构并行：核心收益总结\n\n## 核心收益\n\n| 维度 | 收益说明 |\n|------|----------|\n| **容量扩展** | 突破 GPU 显存上限，以 NVMe（TB级）作为溢出层，支持超大模型/数据集 |\n| **带宽利用** | 三层带宽梯度（HBM > DDR > NV"
+    },
+    {
+      "label": "round4_warm_short_ttft",
+      "chunks": 100,
+      "ttft_ms": 1598.6,
+      "total_ms": 17158.9,
+      "decode_tps": 6.42,
+      "median_inter_token_ms": 152.0,
+      "has_replacement_char": false,
+      "vram_experts": 1333,
+      "vram_hit_pct": 56.45,
+      "delta_evictions": 48,
+      "delta_promotions": 48,
+      "delta_gpu_ms": 2244.0,
+      "delta_cpu_ms": 3273.9,
+      "delta_overlap_ms": 1416.4,
+      "avg_tps_engine": 5.52,
+      "sample_preview": "## 首字延迟（TTFT）与流式输出\n\n**一句话解释：**\n\n> **TTFT（Time To First Token）** 是从用户发送请求到大模型生成并返回**第一个 token** 的时间间隔，而流式输出（Streaming）通过让模型**边生成边返回**，将用户感知到的等待时间从\"等全部生成完\"缩短为\"只等第"
+    }
+  ],
+  "final_telemetry": {
+    "avg_decode_tok_s": 5.515397020730557,
+    "backend": "qwen4_hyperstream_safetensors",
+    "cpu_rayon_threads": 24,
+    "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+    "is_fp8": true,
+    "logical_pos": 144,
+    "mapped_disk_gib": 56.03374938108027,
+    "model_name": "Qwen4-35B-A3B-FP8",
+    "num_experts": 256,
+    "num_layers": 40,
+    "ple_engram": [
+      {
+        "bytes_read": 1685504,
+        "layer_idx": 1,
+        "lookups": 13168,
+        "shards": 128,
+        "weight_scale": 0.005126953125
+      }
+    ],
+    "quat_memory": {
+      "channels": 32,
+      "evicted_tokens_absorbed": 0,
+      "max_norm_defect_post_snap": 0.0
+    },
+    "tier_store": {
+      "cumulative_cpu_us": 25546708,
+      "cumulative_gpu_us": 14117090,
+      "cumulative_overlap_saved_us": 8023251,
+      "dynamic_evictions": 775,
+      "dynamic_promotions": 2108,
+      "pre_resolved_scale_bytes": 7864320,
+      "ram_budget_bytes": 0,
+      "ram_cached_experts": 0,
+      "ram_used_bytes": 0,
+      "tier0_vram_hits": 148677,
+      "tier1_ram_hits": 0,
+      "tier2_nvme_hits": 114683,
+      "total_experts_cataloged": 10240,
+      "vram_budget_bytes": 8388608000,
+      "vram_cached_experts": 1333,
+      "vram_hit_rate_pct": 56.45390340218712,
+      "vram_used_bytes": 8386510848
+    },
+    "top_k": 8,
+    "total_evicted_tokens": 0,
+    "total_tokens_generated": 620,
+    "ttt_adapter": {
+      "active_vocab_entries": 0,
+      "rank": 32,
+      "revision": 0,
+      "snapshots": 0
+    }
+  }
+}

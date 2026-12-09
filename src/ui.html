@@ -106,6 +106,7 @@ function appendMsg(role, text) {
   const log = document.getElementById('chat-log');
   log.appendChild(el);
   log.scrollTop = log.scrollHeight;
+  return el;
 }
 async function sendChat() {
   const inp = document.getElementById('prompt-input');
@@ -114,15 +115,64 @@ async function sendChat() {
   inp.value = '';
   history.push({ role: 'user', content: text });
   appendMsg('user', text);
-  const res = await fetch('/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'qwen4-hyperstream', messages: history, max_tokens: 512, temperature: 0.4 })
-  });
-  const data = await res.json();
-  const reply = data.choices?.[0]?.message?.content || JSON.stringify(data);
-  history.push({ role: 'assistant', content: reply });
-  appendMsg('assistant', reply);
+
+  const el = appendMsg('assistant', '⏳ 正在预填充 Prompt（首次冷启动约 1–3s）...');
+  const log = document.getElementById('chat-log');
+  const t0 = performance.now();
+  let firstTok = null;
+  let chunks = 0;
+  let fullReply = '';
+
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'qwen4-hyperstream',
+        messages: history,
+        max_tokens: 768,
+        temperature: 0.35,
+        stream: true
+      })
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          const obj = JSON.parse(payload);
+          const delta = obj.choices?.[0]?.delta?.content;
+          if (delta) {
+            if (firstTok === null) firstTok = performance.now();
+            chunks += 1;
+            fullReply += delta;
+            const ttft = ((firstTok - t0) / 1000).toFixed(2);
+            const dt = Math.max((performance.now() - firstTok) / 1000, 0.001);
+            const tps = (Math.max(chunks - 1, 1) / dt).toFixed(2);
+            el.textContent = `Assistant: ${fullReply}\n\n[实时流式 · TTFT ${ttft}s · ${tps} tok/s · ${chunks} tok]`;
+            log.scrollTop = log.scrollHeight;
+          }
+        } catch (_) {}
+      }
+    }
+    const ttft = firstTok ? ((firstTok - t0) / 1000).toFixed(2) : '-';
+    const dt = firstTok ? Math.max((performance.now() - firstTok) / 1000, 0.001) : 1;
+    const tps = (Math.max(chunks - 1, 1) / dt).toFixed(2);
+    el.textContent = `Assistant: ${fullReply}\n\n[完成 · TTFT ${ttft}s · ${tps} tok/s · ${chunks} tok]`;
+    history.push({ role: 'assistant', content: fullReply });
+  } catch (e) {
+    el.textContent = 'Assistant Error: ' + e;
+  }
   pollTelemetry();
 }
 async function doRewrite() {

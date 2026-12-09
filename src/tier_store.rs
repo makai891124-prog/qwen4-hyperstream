@@ -25,6 +25,7 @@ use crate::config::Qwen4TextConfig;
 use crate::fp8::{
     bf16_bytes_to_f32, dequantize_fp8_block_to_bf16, dequantize_fp8_block_to_f32,
     f16_bytes_to_f32, f32_bytes_to_f32, matvec_bf16_bytes, matvec_f32_bytes, matvec_fp8_block,
+    matvec_fp8_block_batch,
 };
 use crate::safetensors_mmap::{SafetensorsMmapStore, StDType};
 
@@ -515,12 +516,11 @@ impl TieredExpertStore {
         }
     }
 
-    fn maybe_promote_to_vram(&self, layer_idx: usize, expert_idx: usize, step: u64) {
+    fn maybe_promote_to_vram(&self, layer_idx: usize, expert_idx: usize, step: u64, freq: u64) {
         if self.dispatch_mode == DispatchMode::CpuOffloadOnly || self.vram_budget_bytes == 0 {
             return;
         }
         let flat = self.flat_idx(layer_idx, expert_idx);
-        let freq = self.freq_table[flat].fetch_add(1, Ordering::Relaxed) + 1;
         let threshold = match self.dispatch_mode {
             DispatchMode::GpuPrefer => 1,
             DispatchMode::HybridParallel => self.promote_threshold,
@@ -545,7 +545,10 @@ impl TieredExpertStore {
             let used = self.vram_used.load(Ordering::Relaxed);
             if used + need > self.vram_budget_bytes && !cache_ro.is_empty() {
                 let min_hits = cache_ro.values().map(|e| e.hits).min().unwrap_or(u64::MAX);
-                if freq <= min_hits {
+                // Anti-thrash LFU hysteresis: challenger must beat victim by >=25% (at least +8 hits)
+                // to prevent synchronous BF16 dequant/upload ping-pong during steady-state decode!
+                let required = min_hits.saturating_add((min_hits / 4).max(8));
+                if freq < required {
                     return;
                 }
             }
@@ -562,7 +565,8 @@ impl TieredExpertStore {
         let mut used = self.vram_used.load(Ordering::Relaxed);
         if used + need > self.vram_budget_bytes && !cache.is_empty() {
             let min_hits = cache.values().map(|e| e.hits).min().unwrap_or(u64::MAX);
-            if freq <= min_hits {
+            let required = min_hits.saturating_add((min_hits / 4).max(8));
+            if freq < required {
                 return;
             }
         }
@@ -595,7 +599,15 @@ impl TieredExpertStore {
     }
 
     /// Execute one expert on CPU (AVX2+FMA) with zero per-call HashMap lookups or scale allocations!
-    fn run_cpu_expert_single(&self, layer_idx: usize, expert_idx: usize, x: &[f32]) -> Result<Vec<f32>> {
+    /// When `row_parallel` is true (e.g., decode with few cold experts), Rayon splits matrix rows
+    /// across all 24 threads so no CPU cores sit idle!
+    fn run_cpu_expert_single(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        x: &[f32],
+        row_parallel: bool,
+    ) -> Result<Vec<f32>> {
         let h = self.hidden_size;
         let inter = self.inter_size;
         let flat = self.flat_idx(layer_idx, expert_idx);
@@ -606,7 +618,7 @@ impl TieredExpertStore {
             let ram_hit = self.ram_cache.read().unwrap().get(&key).cloned();
             if let Some(ram_exp) = ram_hit {
                 self.tier1_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(eval_ram_expert(&ram_exp, &self.resolved[flat], h, inter, x));
+                return Ok(eval_ram_expert(&ram_exp, &self.resolved[flat], h, inter, x, row_parallel));
             }
         }
 
@@ -628,13 +640,13 @@ impl TieredExpertStore {
                 let d_u8 = self.store.raw_span(down.shard_idx, down.start, down.end);
                 eval_fp8_slices(
                     g_u8, gate_scale, u_u8, up_scale, d_u8, down_scale, h, inter, *block_r,
-                    *block_c, x,
+                    *block_c, x, row_parallel,
                 )
             }
             ResolvedExpert::Fused3D { gate_up, down, dtype } => {
                 let gu = self.store.raw_span(gate_up.shard_idx, gate_up.start, gate_up.end);
                 let dn = self.store.raw_span(down.shard_idx, down.start, down.end);
-                eval_dense_raw_expert(gu, dn, *dtype, h, inter, x)
+                eval_dense_raw_expert(gu, dn, *dtype, h, inter, x, row_parallel)
             }
             ResolvedExpert::PerExpertDense { gate, up, down, dtype } => {
                 let g = self.store.raw_span(gate.shard_idx, gate.start, gate.end);
@@ -643,7 +655,7 @@ impl TieredExpertStore {
                 let mut gu = Vec::with_capacity(g.len() + u.len());
                 gu.extend_from_slice(g);
                 gu.extend_from_slice(u);
-                eval_dense_raw_expert(&gu, dn, *dtype, h, inter, x)
+                eval_dense_raw_expert(&gu, dn, *dtype, h, inter, x, row_parallel)
             }
         };
 
@@ -666,6 +678,118 @@ impl TieredExpertStore {
         Ok(out)
     }
 
+    /// Execute one cold expert across a batch of `K` tokens routed to it during prefill.
+    /// Reads the expert's 3 MiB FP8 weights ONCE into CPU cache for all `K` tokens!
+    fn run_cpu_expert_batch(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        xs: &[&[f32]],
+        row_parallel_single: bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        if xs.len() == 1 {
+            return Ok(vec![self.run_cpu_expert_single(
+                layer_idx,
+                expert_idx,
+                xs[0],
+                row_parallel_single,
+            )?]);
+        }
+        let h = self.hidden_size;
+        let inter = self.inter_size;
+        let flat = self.flat_idx(layer_idx, expert_idx);
+        let key = (layer_idx, expert_idx);
+        let k_u64 = xs.len() as u64;
+
+        if self.ram_budget_bytes > 0 {
+            let ram_hit = self.ram_cache.read().unwrap().get(&key).cloned();
+            if let Some(ram_exp) = ram_hit {
+                self.tier1_hits.fetch_add(k_u64, Ordering::Relaxed);
+                return Ok(match (ram_exp.as_ref(), &self.resolved[flat]) {
+                    (
+                        RamExpert::Fp8Block {
+                            gate_u8,
+                            up_u8,
+                            down_u8,
+                            ..
+                        },
+                        ResolvedExpert::Fp8PerExpert {
+                            gate_scale,
+                            up_scale,
+                            down_scale,
+                            block_r,
+                            block_c,
+                            ..
+                        },
+                    ) => eval_fp8_slices_batch(
+                        gate_u8, gate_scale, up_u8, up_scale, down_u8, down_scale, h, inter,
+                        *block_r, *block_c, xs,
+                    ),
+                    _ => xs
+                        .iter()
+                        .map(|x| eval_ram_expert(&ram_exp, &self.resolved[flat], h, inter, x, false))
+                        .collect(),
+                });
+            }
+        }
+
+        self.tier2_hits.fetch_add(k_u64, Ordering::Relaxed);
+        let outs = match &self.resolved[flat] {
+            ResolvedExpert::Fp8PerExpert {
+                gate,
+                up,
+                down,
+                gate_scale,
+                up_scale,
+                down_scale,
+                block_r,
+                block_c,
+            } => {
+                let g_u8 = self.store.raw_span(gate.shard_idx, gate.start, gate.end);
+                let u_u8 = self.store.raw_span(up.shard_idx, up.start, up.end);
+                let d_u8 = self.store.raw_span(down.shard_idx, down.start, down.end);
+                eval_fp8_slices_batch(
+                    g_u8, gate_scale, u_u8, up_scale, d_u8, down_scale, h, inter, *block_r,
+                    *block_c, xs,
+                )
+            }
+            ResolvedExpert::Fused3D { gate_up, down, dtype } => {
+                let gu = self.store.raw_span(gate_up.shard_idx, gate_up.start, gate_up.end);
+                let dn = self.store.raw_span(down.shard_idx, down.start, down.end);
+                xs.iter()
+                    .map(|x| eval_dense_raw_expert(gu, dn, *dtype, h, inter, x, false))
+                    .collect()
+            }
+            ResolvedExpert::PerExpertDense { gate, up, down, dtype } => {
+                let g = self.store.raw_span(gate.shard_idx, gate.start, gate.end);
+                let u = self.store.raw_span(up.shard_idx, up.start, up.end);
+                let dn = self.store.raw_span(down.shard_idx, down.start, down.end);
+                let mut gu = Vec::with_capacity(g.len() + u.len());
+                gu.extend_from_slice(g);
+                gu.extend_from_slice(u);
+                xs.iter()
+                    .map(|x| eval_dense_raw_expert(&gu, dn, *dtype, h, inter, x, false))
+                    .collect()
+            }
+        };
+
+        if self.ram_budget_bytes > 0 {
+            let used = self.ram_used.load(Ordering::Relaxed);
+            if used + (self.approx_ram_expert_bytes() as u64) <= self.ram_budget_bytes {
+                let re = self.load_ram_expert_from_mmap(flat);
+                let b = re.bytes() as u64;
+                let mut map = self.ram_cache.write().unwrap();
+                if !map.contains_key(&key)
+                    && self.ram_used.load(Ordering::Relaxed) + b <= self.ram_budget_bytes
+                {
+                    map.insert(key, Arc::new(re));
+                    self.ram_used.fetch_add(b, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(outs)
+    }
+
     /// **True Heterogeneous GPU + CPU Parallel MoE Execution** via zero-spawn-cost `rayon::join`.
     pub fn forward_routed_experts_hybrid(
         &self,
@@ -680,9 +804,9 @@ impl TieredExpertStore {
         let dtype = x_dev.dtype();
         let step = self.step_counter.fetch_add(1, Ordering::Relaxed) + 1;
 
-        let mut gpu_jobs: Vec<(usize, Arc<GpuExpert>, f32)> = Vec::new();
+        let mut gpu_jobs: Vec<(usize, usize, Arc<GpuExpert>, f32)> = Vec::new();
         let mut cpu_jobs: Vec<(usize, usize, f32)> = Vec::new();
-        let mut to_promote: Vec<usize> = Vec::new();
+        let mut to_promote: Vec<(usize, u64)> = Vec::new();
 
         {
             let mut vram_map = self.vram_cache.write().unwrap();
@@ -693,12 +817,14 @@ impl TieredExpertStore {
                             entry.hits += 1;
                             entry.last_step = step;
                             self.tier0_hits.fetch_add(1, Ordering::Relaxed);
-                            gpu_jobs.push((t, entry.expert.clone(), w));
+                            gpu_jobs.push((t, exp_idx, entry.expert.clone(), w));
                             continue;
                         }
                     }
                     cpu_jobs.push((t, exp_idx, w));
-                    to_promote.push(exp_idx);
+                    let flat = self.flat_idx(layer_idx, exp_idx);
+                    let freq = self.freq_table[flat].fetch_add(1, Ordering::Relaxed) + 1;
+                    to_promote.push((exp_idx, freq));
                 }
             }
         }
@@ -711,29 +837,53 @@ impl TieredExpertStore {
                 }
                 let tg0 = Instant::now();
                 let res: Result<Option<Tensor>> = (|| {
-                    let mut per_tok: Vec<Option<Tensor>> = vec![None; seq_len];
-                    for (t, gpu_exp, weight) in &gpu_jobs {
-                        let x_t = x_dev.narrow(0, *t, 1)?;
-                        let gu = x_t.matmul(&gpu_exp.gate_up_w.t()?)?;
+                    if seq_len == 1 {
+                        // Ultra-low-overhead decode fast path (single token, <= 8 hot experts)
+                        let mut acc: Option<Tensor> = None;
+                        for (_t, _exp_idx, gpu_exp, weight) in &gpu_jobs {
+                            let gu = x_dev.matmul(&gpu_exp.gate_up_w.t()?)?;
+                            let gate = gu.narrow(1, 0, inter)?;
+                            let up = gu.narrow(1, inter, inter)?;
+                            let act = (candle_nn::ops::silu(&gate)? * up)?;
+                            let y = act
+                                .matmul(&gpu_exp.down_w.t()?)?
+                                .to_dtype(DType::F32)?
+                                .affine(*weight as f64, 0.0)?;
+                            acc = match acc {
+                                Some(prev) => Some((prev + y)?),
+                                None => Some(y),
+                            };
+                        }
+                        return Ok(acc);
+                    }
+
+                    // Prefill fast path: group by expert -> ONE batched Tensor Core GEMM per cached expert!
+                    let mut by_exp: HashMap<usize, (Arc<GpuExpert>, Vec<u32>, Vec<f32>)> =
+                        HashMap::new();
+                    for (t, exp_idx, gpu_exp, weight) in &gpu_jobs {
+                        let entry = by_exp
+                            .entry(*exp_idx)
+                            .or_insert_with(|| (gpu_exp.clone(), Vec::new(), Vec::new()));
+                        entry.1.push(*t as u32);
+                        entry.2.push(*weight);
+                    }
+                    let mut acc = Tensor::zeros((seq_len, h), DType::F32, &self.device)?;
+                    for (_exp_idx, (gpu_exp, tok_ids, weights)) in by_exp {
+                        let k = tok_ids.len();
+                        let idx_t = Tensor::from_vec(tok_ids, k, &self.device)?;
+                        let w_t = Tensor::from_vec(weights, (k, 1), &self.device)?;
+                        let x_b = x_dev.index_select(&idx_t, 0)?;
+                        let gu = x_b.matmul(&gpu_exp.gate_up_w.t()?)?;
                         let gate = gu.narrow(1, 0, inter)?;
                         let up = gu.narrow(1, inter, inter)?;
                         let act = (candle_nn::ops::silu(&gate)? * up)?;
                         let y = act
                             .matmul(&gpu_exp.down_w.t()?)?
                             .to_dtype(DType::F32)?
-                            .affine(*weight as f64, 0.0)?;
-                        per_tok[*t] = match per_tok[*t].take() {
-                            Some(prev) => Some((prev + y)?),
-                            None => Some(y),
-                        };
+                            .broadcast_mul(&w_t)?;
+                        acc = acc.index_add(&idx_t, &y, 0)?;
                     }
-                    let zero = Tensor::zeros((1, h), DType::F32, &self.device)?;
-                    let rows: Vec<Tensor> = per_tok
-                        .into_iter()
-                        .map(|opt| opt.unwrap_or_else(|| zero.clone()))
-                        .collect();
-                    let refs: Vec<&Tensor> = rows.iter().collect();
-                    Ok(Some(Tensor::cat(&refs, 0)?))
+                    Ok(Some(acc))
                 })();
                 (res, tg0.elapsed().as_micros() as u64)
             },
@@ -744,22 +894,64 @@ impl TieredExpertStore {
                 let tc0 = Instant::now();
                 let res: Result<Vec<f32>> = (|| {
                     let mut acc = vec![0.0f32; seq_len * h];
-                    let partials: Vec<Result<(usize, Vec<f32>)>> = cpu_jobs
-                        .par_iter()
-                        .map(|&(t, exp_idx, weight)| {
-                            let x_t = &x_cpu[t * h..(t + 1) * h];
-                            let mut y = self.run_cpu_expert_single(layer_idx, exp_idx, x_t)?;
-                            for v in &mut y {
-                                *v *= weight;
+                    if seq_len == 1 {
+                        // Single-token decode: engage all 24 CPU threads via row-level parallelism!
+                        let use_row_par = cpu_jobs.len() <= 12;
+                        let partials: Vec<Result<(usize, Vec<f32>)>> = cpu_jobs
+                            .par_iter()
+                            .map(|&(t, exp_idx, weight)| {
+                                let x_t = &x_cpu[t * h..(t + 1) * h];
+                                let mut y =
+                                    self.run_cpu_expert_single(layer_idx, exp_idx, x_t, use_row_par)?;
+                                for v in &mut y {
+                                    *v *= weight;
+                                }
+                                Ok((t, y))
+                            })
+                            .collect();
+                        for item in partials {
+                            let (t, y) = item?;
+                            let dst = &mut acc[t * h..(t + 1) * h];
+                            for j in 0..h {
+                                dst[j] += y[j];
                             }
-                            Ok((t, y))
+                        }
+                        return Ok(acc);
+                    }
+
+                    // Prefill: group by expert so every cold expert's 3 MiB FP8 weights are loaded ONCE
+                    // across all K tokens routed to it (up to Kx less memory traffic + 4x less FP8 decode!)
+                    let mut by_exp: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+                    for &(t, exp_idx, weight) in &cpu_jobs {
+                        by_exp.entry(exp_idx).or_default().push((t, weight));
+                    }
+                    let groups: Vec<(usize, Vec<(usize, f32)>)> = by_exp.into_iter().collect();
+                    let row_par_single = groups.len() <= 12;
+                    let partials: Vec<Result<Vec<(usize, Vec<f32>)>>> = groups
+                        .par_iter()
+                        .map(|(exp_idx, tok_list)| {
+                            let xs: Vec<&[f32]> = tok_list
+                                .iter()
+                                .map(|&(t, _)| &x_cpu[t * h..(t + 1) * h])
+                                .collect();
+                            let mut ys =
+                                self.run_cpu_expert_batch(layer_idx, *exp_idx, &xs, row_par_single)?;
+                            let mut weighted = Vec::with_capacity(tok_list.len());
+                            for (&(t, w), mut y) in tok_list.iter().zip(ys.drain(..)) {
+                                for v in &mut y {
+                                    *v *= w;
+                                }
+                                weighted.push((t, y));
+                            }
+                            Ok(weighted)
                         })
                         .collect();
-                    for item in partials {
-                        let (t, y) = item?;
-                        let dst = &mut acc[t * h..(t + 1) * h];
-                        for j in 0..h {
-                            dst[j] += y[j];
+                    for batch in partials {
+                        for (t, y) in batch? {
+                            let dst = &mut acc[t * h..(t + 1) * h];
+                            for j in 0..h {
+                                dst[j] += y[j];
+                            }
                         }
                     }
                     Ok(acc)
@@ -790,10 +982,23 @@ impl TieredExpertStore {
         };
 
         if !to_promote.is_empty() && self.dispatch_mode != DispatchMode::CpuOffloadOnly {
-            to_promote.sort_unstable();
-            to_promote.dedup();
-            for &exp_idx in to_promote.iter().take(2) {
-                self.maybe_promote_to_vram(layer_idx, exp_idx, step);
+            // Rank candidates by highest observed frequency (not lowest expert index!) so the truly
+            // hottest experts enter Tier 0 VRAM; cap at 1 candidate/layer once VRAM pool is full.
+            to_promote.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let mut seen = Vec::with_capacity(2);
+            let pool_full = self.vram_used.load(Ordering::Relaxed)
+                + (3 * h * inter * 2) as u64
+                > self.vram_budget_bytes;
+            let limit = if pool_full { 1 } else { 2 };
+            for &(exp_idx, freq) in &to_promote {
+                if seen.contains(&exp_idx) {
+                    continue;
+                }
+                seen.push(exp_idx);
+                self.maybe_promote_to_vram(layer_idx, exp_idx, step, freq);
+                if seen.len() >= limit {
+                    break;
+                }
             }
         }
 
@@ -844,8 +1049,24 @@ fn eval_fp8_slices(
     block_r: usize,
     block_c: usize,
     x: &[f32],
+    row_parallel: bool,
 ) -> Vec<f32> {
     let mut y = vec![0.0f32; h];
+    if row_parallel {
+        // Avoid holding thread-local RefCell borrows across nested Rayon joins (work-stealing safe!)
+        let mut gate = vec![0.0f32; inter];
+        let mut up = vec![0.0f32; inter];
+        rayon::join(
+            || matvec_fp8_block(g_u8, g_sc, inter, h, block_r, block_c, x, &mut gate, true),
+            || matvec_fp8_block(u_u8, u_sc, inter, h, block_r, block_c, x, &mut up, true),
+        );
+        for j in 0..inter {
+            let g = gate[j];
+            gate[j] = (g / (1.0 + (-g).exp())) * up[j];
+        }
+        matvec_fp8_block(d_u8, d_sc, h, inter, block_r, block_c, &gate, &mut y, true);
+        return y;
+    }
     SCRATCH_GATE.with(|g_cell| {
         SCRATCH_UP.with(|u_cell| {
             let mut gate = g_cell.borrow_mut();
@@ -864,12 +1085,44 @@ fn eval_fp8_slices(
     y
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_fp8_slices_batch(
+    g_u8: &[u8],
+    g_sc: &[f32],
+    u_u8: &[u8],
+    u_sc: &[f32],
+    d_u8: &[u8],
+    d_sc: &[f32],
+    h: usize,
+    inter: usize,
+    block_r: usize,
+    block_c: usize,
+    xs: &[&[f32]],
+) -> Vec<Vec<f32>> {
+    let k = xs.len();
+    let mut gates: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0f32; inter]).collect();
+    let mut ups: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0f32; inter]).collect();
+    matvec_fp8_block_batch(g_u8, g_sc, inter, h, block_r, block_c, xs, &mut gates);
+    matvec_fp8_block_batch(u_u8, u_sc, inter, h, block_r, block_c, xs, &mut ups);
+    for t in 0..k {
+        for j in 0..inter {
+            let g = gates[t][j];
+            gates[t][j] = (g / (1.0 + (-g).exp())) * ups[t][j];
+        }
+    }
+    let act_refs: Vec<&[f32]> = gates.iter().map(|v| v.as_slice()).collect();
+    let mut ys: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0f32; h]).collect();
+    matvec_fp8_block_batch(d_u8, d_sc, h, inter, block_r, block_c, &act_refs, &mut ys);
+    ys
+}
+
 fn eval_ram_expert(
     exp: &RamExpert,
     resolved: &ResolvedExpert,
     h: usize,
     inter: usize,
     x: &[f32],
+    row_parallel: bool,
 ) -> Vec<f32> {
     match (exp, resolved) {
         (
@@ -889,7 +1142,7 @@ fn eval_ram_expert(
             },
         ) => eval_fp8_slices(
             gate_u8, gate_scale, up_u8, up_scale, down_u8, down_scale, h, inter, *block_r,
-            *block_c, x,
+            *block_c, x, row_parallel,
         ),
         (
             RamExpert::DenseRaw {
@@ -899,7 +1152,7 @@ fn eval_ram_expert(
                 ..
             },
             _,
-        ) => eval_dense_raw_expert(gate_up_raw, down_raw, *dtype, h, inter, x),
+        ) => eval_dense_raw_expert(gate_up_raw, down_raw, *dtype, h, inter, x, row_parallel),
         _ => vec![0.0f32; h],
     }
 }
@@ -911,27 +1164,28 @@ fn eval_dense_raw_expert(
     h: usize,
     inter: usize,
     x: &[f32],
+    row_parallel: bool,
 ) -> Vec<f32> {
     let mut gu = vec![0.0f32; 2 * inter];
     let mut y = vec![0.0f32; h];
     match dtype {
         StDType::BF16 => {
-            matvec_bf16_bytes(gate_up_raw, 2 * inter, h, x, &mut gu, false);
+            matvec_bf16_bytes(gate_up_raw, 2 * inter, h, x, &mut gu, row_parallel);
             let mut act = vec![0.0f32; inter];
             for j in 0..inter {
                 let g = gu[j];
                 act[j] = (g / (1.0 + (-g).exp())) * gu[inter + j];
             }
-            matvec_bf16_bytes(down_raw, h, inter, &act, &mut y, false);
+            matvec_bf16_bytes(down_raw, h, inter, &act, &mut y, row_parallel);
         }
         StDType::F32 => {
-            matvec_f32_bytes(gate_up_raw, 2 * inter, h, x, &mut gu, false);
+            matvec_f32_bytes(gate_up_raw, 2 * inter, h, x, &mut gu, row_parallel);
             let mut act = vec![0.0f32; inter];
             for j in 0..inter {
                 let g = gu[j];
                 act[j] = (g / (1.0 + (-g).exp())) * gu[inter + j];
             }
-            matvec_f32_bytes(down_raw, h, inter, &act, &mut y, false);
+            matvec_f32_bytes(down_raw, h, inter, &act, &mut y, row_parallel);
         }
         StDType::F16 => {
             let gu_f = f16_bytes_to_f32(gate_up_raw);

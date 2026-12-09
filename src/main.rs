@@ -546,6 +546,8 @@ async fn chat_completions_handler(
             };
             let mut gen_ids: Vec<u32> = Vec::new();
             let mut prev_text = String::new();
+            let mut emitted_len: usize = 0;
+            let mut in_tool_call = false;
 
             for _ in 0..max_new {
                 let next_tok = eng.sample_next_token(&cur_logits);
@@ -557,13 +559,24 @@ async fn chat_completions_handler(
                 let clean_full = full_text
                     .replace("<|im_end|>", "")
                     .replace("<|endoftext|>", "");
-                let delta = if clean_full.len() >= prev_text.len() && clean_full.is_char_boundary(prev_text.len()) {
-                    clean_full[prev_text.len()..].to_string()
+                if has_tools && clean_full.contains("<tool_call>") {
+                    in_tool_call = true;
+                }
+                // Hold back trailing U+FFFD replacement chars from multi-byte UTF-8 BPE splits
+                let safe_end = clean_full.trim_end_matches('\u{FFFD}').len();
+                let delta = if !in_tool_call
+                    && safe_end > emitted_len
+                    && clean_full.is_char_boundary(emitted_len)
+                {
+                    let slice = clean_full[emitted_len..safe_end].to_string();
+                    emitted_len = safe_end;
+                    slice
                 } else {
                     String::new()
                 };
                 prev_text = clean_full;
 
+                // Stream visible text tokens live; suppress raw XML `<tool_call>` markup from content delta
                 if !delta.is_empty() {
                     let chunk = json!({
                         "id": id,
@@ -580,6 +593,9 @@ async fn chat_completions_handler(
                         break;
                     }
                 }
+                if has_tools && prev_text.contains("</tool_call>") {
+                    break;
+                }
                 if stop_seqs.iter().any(|s| !s.is_empty() && prev_text.ends_with(s)) {
                     break;
                 }
@@ -588,12 +604,46 @@ async fn chat_completions_handler(
                     Err(_) => break,
                 }
             }
+            let parsed = parse_assistant_output(&prev_text, has_tools);
+            let finish_reason = if !parsed.tool_calls.is_empty() {
+                let tc_deltas: Vec<Value> = parsed
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tc)| {
+                        json!({
+                            "index": idx,
+                            "id": tc.id,
+                            "type": tc.kind,
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments
+                            }
+                        })
+                    })
+                    .collect();
+                let tc_chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req_model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "tool_calls": tc_deltas },
+                        "finish_reason": null
+                    }]
+                });
+                let _ = tx.send(Ok(Event::default().data(tc_chunk.to_string())));
+                "tool_calls"
+            } else {
+                "stop"
+            };
             let done_chunk = json!({
                 "id": id,
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": req_model,
-                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }]
             });
             let _ = tx.send(Ok(Event::default().data(done_chunk.to_string())));
             let _ = tx.send(Ok(Event::default().data("[DONE]")));

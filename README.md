@@ -11,7 +11,7 @@
 > - Keeps all 40 layers of full-precision BF16 Attention/DeltaNet/mHC/Shared-Experts/LM-Head resident in just **4.32 GiB VRAM** and dynamically caches **1,166 hottest MoE experts** in VRAM (`13,912 / 16,376 MiB` steady-state, zero OOM).
 > - Overlaps **92.4% of GPU MoE execution** (`28.55 s / 30.89 s`) concurrently behind 24-thread CPU AVX2+FMA cold-expert execution via zero-spawn-cost `rayon::join`.
 > - Reduces the **19.07 GiB (20.48B) N-gram PLE/Engram table** to **0 B VRAM** and only **10.25 MiB** total NVMe/page-cache reads across 80,048 lookups (**1,900× memory reduction**).
-> - Serves full OpenAI `/v1/chat/completions` (SSE + **native Qwen4 XML `<tool_call><function=...>` Tool Calling**), live localized **In-Place TTT** fast-weight rewriting, **`SU(2)^32` Quaternion Eviction Memory**, and open-source **ReAct + RLM (Recursive Language Model)** local agents.
+> - Serves full OpenAI `/v1/chat/completions` (**UTF-8-safe live SSE typewriter streaming** + **native Qwen4 XML `<tool_call><function=...>` Tool Calling** in both Web UI & CLI Agent), live localized **In-Place TTT** fast-weight rewriting, **`SU(2)^32` Quaternion Eviction Memory**, and open-source **ReAct + RLM (Recursive Language Model)** local agents.
 
 ---
 
@@ -50,7 +50,7 @@ Full reproducible report: [verification_artifacts/qwen4_35b_live_report.json](ve
 | Cold Mount & O(1) Index + 7.5 MiB Scale Preload | **3.03 s** |
 | Post-Load GPU VRAM (incl. 2.5 GiB Windows desktop) | **6,925 / 16,376 MiB** (4.32 GiB Hot Core BF16) |
 | Steady-State Peak VRAM (with 1,166 Hot Experts in Tier 0) | **13,912 / 16,376 MiB** (`99.94%` of 7,000 MiB expert budget, zero OOM) |
-| Decode Speed (558 generated tokens across cold → warm) | **2.60 tok/s** (cold NVMe) → **4.22 tok/s** (warming) → **5.17 tok/s** cumulative avg |
+| Decode Speed (56 GiB official FP8, cold → hot DDR5/VRAM steady-state) | **3.54 tok/s** (cold) → **6.42 tok/s** (warm, **56.82% VRAM hit rate**) → **9.63–10.84 tok/s** (fully hot page cache, **90.7 ms/tok**, **1.06 s TTFT** via pure bitwise 4×-unrolled AVX2 FP8 + 24T row-parallel + anti-thrash frequency-ranked LFU) |
 | GPU ‖ CPU `rayon::join` Overlap Saved | **28.55 s saved** out of **30.89 s** GPU expert compute (**92.4% overlap efficiency**) |
 | 20.48B N-gram PLE/Engram NVMe I/O (80,048 head lookups) | **10.25 MiB total** (vs 19.07 GiB dense table — **1,900× reduction**, **0 B VRAM**) |
 | Native Qwen4 XML Tool-Calling Agent (`openai` SDK) | **PASS** — autonomously invoked `hardware_telemetry` & reported exact live GPU/VRAM/tok/s |
