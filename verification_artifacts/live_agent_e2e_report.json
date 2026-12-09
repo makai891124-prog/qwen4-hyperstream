@@ -1,0 +1,149 @@
+{
+  "server_health": {
+    "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+    "model": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+    "status": "ok",
+    "timestamp": "2026-12-09T14:53:47.525544400+00:00"
+  },
+  "hardware_telemetry": {
+    "cpu_logical_threads": 24,
+    "python": "3.10.11",
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+      "vram_used_mib": 9152.0,
+      "vram_total_mib": 16376.0,
+      "util_pct": 3.0,
+      "temp_c": 34.0,
+      "power_w": 37.03
+    },
+    "torch_cuda": {
+      "available": true,
+      "device": "NVIDIA GeForce RTX 4070 Ti SUPER",
+      "bf16_supported": true
+    },
+    "rust_engine_telemetry": {
+      "avg_decode_tok_s": 0.0,
+      "backend": "gguf_compat_cuda",
+      "cpu_rayon_threads": 24,
+      "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+      "hidden_dim": 3584,
+      "logical_pos": 0,
+      "model_name": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+      "num_layers": 28,
+      "quat_memory": {
+        "channels": 32,
+        "evicted_tokens_absorbed": 0,
+        "max_norm_defect_post_snap": 0.0
+      },
+      "total_evicted_tokens": 0,
+      "total_tokens_generated": 0,
+      "ttt_adapter": {
+        "active_vocab_entries": 0,
+        "rank": 32,
+        "revision": 0,
+        "snapshots": 0
+      },
+      "vocab_size": 152064
+    }
+  },
+  "lean4_verification": {
+    "build_ok": true,
+    "strict_gate_passed": true,
+    "no_sorry": true,
+    "no_admit": true,
+    "no_native_decide": true,
+    "no_custom_axiom": true,
+    "duration_ms": 812.0,
+    "stdout": "",
+    "stderr": ""
+  },
+  "cuda_sandbox_eval": {
+    "exit_code": 0,
+    "duration_ms": 2352.26,
+    "stdout": "CUDA_BF16_MATMUL_OK norm=11584.00 dev=NVIDIA GeForce RTX 4070 Ti SUPER\n",
+    "stderr": ""
+  },
+  "live_ttt_rewrite": {
+    "duration_ms": 356.9679,
+    "ok": true,
+    "stats": {
+      "active_vocab_entries": 29,
+      "loss_after": 4.435682773590088,
+      "loss_before": 4.540416240692139,
+      "rank": 32,
+      "revision": 1,
+      "steps": 25
+    },
+    "tokens_taught": 6
+  },
+  "rlm_recursive_subcall": {
+    "rlm_chunks_processed": 2,
+    "total_context_chars": 3200,
+    "sub_answers": [
+      {
+        "chunk": 1,
+        "extract": "- **Qwen4-35B-A3B BF16 模型**：21 GiB\n- **Qwen4-35B-A3B FP8 模型**：21 GiB"
+      },
+      {
+        "chunk": 2,
+        "extract": "- **Qwen4-35B-A3B BF16**: 105.85 GiB\n- **Qwen4-35B-A3B FP8**: 56.05 GiB"
+      }
+    ]
+  },
+  "autonomous_tool_agent": {
+    "task": "Call the `hardware_telemetry` tool right now to inspect our live RTX 4070 Ti SUPER GPU and Rust server telemetry, then concisely summarize the GPU name, VRAM usage, and decode speed.",
+    "turns": 2,
+    "elapsed_ms": 4998.73,
+    "final_answer": "The RTX 4070 Ti SUPER GPU is currently in use with 9253.0 MiB out of 16376.0 MiB VRAM, utilizing 67.0% of its capacity. The average decode speed is 36.61 tokens per second.",
+    "tool_trace": [
+      {
+        "turn": 1,
+        "tool": "hardware_telemetry",
+        "args": {
+          "include_server": true
+        },
+        "result": {
+          "cpu_logical_threads": 24,
+          "python": "3.10.11",
+          "gpu": {
+            "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "vram_used_mib": 9253.0,
+            "vram_total_mib": 16376.0,
+            "util_pct": 67.0,
+            "temp_c": 43.0,
+            "power_w": 171.88
+          },
+          "torch_cuda": {
+            "available": true,
+            "device": "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "bf16_supported": true
+          },
+          "rust_engine_telemetry": {
+            "avg_decode_tok_s": 36.60912424179937,
+            "backend": "gguf_compat_cuda",
+            "cpu_rayon_threads": 24,
+            "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+            "hidden_dim": 3584,
+            "logical_pos": 1218,
+            "model_name": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+            "num_layers": 28,
+            "quat_memory": {
+              "channels": 32,
+              "evicted_tokens_absorbed": 0,
+              "max_norm_defect_post_snap": 0.0
+            },
+            "total_evicted_tokens": 0,
+            "total_tokens_generated": 132,
+            "ttt_adapter": {
+              "active_vocab_entries": 29,
+              "rank": 32,
+              "revision": 1,
+              "snapshots": 0
+            },
+            "vocab_size": 152064
+          }
+        }
+      }
+    ]
+  }
+}

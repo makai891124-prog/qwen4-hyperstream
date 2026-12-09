@@ -1,0 +1,310 @@
+{
+  "model_dir": "d:\\manhua\\models\\Qwen4-35B-A3B-FP8",
+  "shards_verified": 33,
+  "total_safetensors_gib": 56.034,
+  "server_boot_secs": 3.03,
+  "server_health": {
+    "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+    "model": "Qwen4-35B-A3B-FP8",
+    "status": "ok",
+    "timestamp": "2026-12-09T15:45:01.693317500+00:00"
+  },
+  "telemetry_after_load": {
+    "cpu_logical_threads": 24,
+    "python": "3.10.11",
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+      "vram_used_mib": 6925.0,
+      "vram_total_mib": 16376.0,
+      "util_pct": 0.0,
+      "temp_c": 34.0,
+      "power_w": 44.17
+    },
+    "torch_cuda": {
+      "available": true,
+      "device": "NVIDIA GeForce RTX 4070 Ti SUPER",
+      "bf16_supported": true
+    },
+    "rust_engine_telemetry": {
+      "avg_decode_tok_s": 0.0,
+      "backend": "qwen4_hyperstream_safetensors",
+      "cpu_rayon_threads": 24,
+      "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+      "is_fp8": true,
+      "logical_pos": 0,
+      "mapped_disk_gib": 56.03374938108027,
+      "model_name": "Qwen4-35B-A3B-FP8",
+      "num_experts": 256,
+      "num_layers": 40,
+      "ple_engram": [
+        {
+          "bytes_read": 0,
+          "layer_idx": 1,
+          "lookups": 0,
+          "shards": 128,
+          "weight_scale": 0.005126953125
+        }
+      ],
+      "quat_memory": {
+        "channels": 32,
+        "evicted_tokens_absorbed": 0,
+        "max_norm_defect_post_snap": 0.0
+      },
+      "tier_store": {
+        "cumulative_cpu_us": 0,
+        "cumulative_gpu_us": 0,
+        "cumulative_overlap_saved_us": 0,
+        "dynamic_evictions": 0,
+        "dynamic_promotions": 0,
+        "pre_resolved_scale_bytes": 7864320,
+        "ram_budget_bytes": 0,
+        "ram_cached_experts": 0,
+        "ram_used_bytes": 0,
+        "tier0_vram_hits": 0,
+        "tier1_ram_hits": 0,
+        "tier2_nvme_hits": 0,
+        "total_experts_cataloged": 10240,
+        "vram_budget_bytes": 7340032000,
+        "vram_cached_experts": 0,
+        "vram_hit_rate_pct": 0.0,
+        "vram_used_bytes": 0
+      },
+      "top_k": 8,
+      "total_evicted_tokens": 0,
+      "total_tokens_generated": 0,
+      "ttt_adapter": {
+        "active_vocab_entries": 0,
+        "rank": 32,
+        "revision": 0,
+        "snapshots": 0
+      }
+    }
+  },
+  "telemetry_after_all_tests": {
+    "cpu_logical_threads": 24,
+    "python": "3.10.11",
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+      "vram_used_mib": 13912.0,
+      "vram_total_mib": 16376.0,
+      "util_pct": 36.0,
+      "temp_c": 38.0,
+      "power_w": 38.51
+    },
+    "torch_cuda": {
+      "available": true,
+      "device": "NVIDIA GeForce RTX 4070 Ti SUPER",
+      "bf16_supported": true
+    },
+    "rust_engine_telemetry": {
+      "avg_decode_tok_s": 5.165130442092513,
+      "backend": "qwen4_hyperstream_safetensors",
+      "cpu_rayon_threads": 24,
+      "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+      "is_fp8": true,
+      "logical_pos": 983,
+      "mapped_disk_gib": 56.03374938108027,
+      "model_name": "Qwen4-35B-A3B-FP8",
+      "num_experts": 256,
+      "num_layers": 40,
+      "ple_engram": [
+        {
+          "bytes_read": 10246144,
+          "layer_idx": 1,
+          "lookups": 80048,
+          "shards": 128,
+          "weight_scale": 0.005126953125
+        }
+      ],
+      "quat_memory": {
+        "channels": 32,
+        "evicted_tokens_absorbed": 0,
+        "max_norm_defect_post_snap": 0.0
+      },
+      "tier_store": {
+        "cumulative_cpu_us": 113802129,
+        "cumulative_gpu_us": 30888876,
+        "cumulative_overlap_saved_us": 28550506,
+        "dynamic_evictions": 1051,
+        "dynamic_promotions": 2217,
+        "pre_resolved_scale_bytes": 7864320,
+        "ram_budget_bytes": 0,
+        "ram_cached_experts": 0,
+        "ram_used_bytes": 0,
+        "tier0_vram_hits": 417287,
+        "tier1_ram_hits": 0,
+        "tier2_nvme_hits": 1183673,
+        "total_experts_cataloged": 10240,
+        "vram_budget_bytes": 7340032000,
+        "vram_cached_experts": 1166,
+        "vram_hit_rate_pct": 26.064798620827503,
+        "vram_used_bytes": 7335837696
+      },
+      "top_k": 8,
+      "total_evicted_tokens": 0,
+      "total_tokens_generated": 558,
+      "ttt_adapter": {
+        "active_vocab_entries": 36,
+        "rank": 32,
+        "revision": 1,
+        "snapshots": 0
+      }
+    }
+  },
+  "direct_chat_zh": {
+    "elapsed_ms": 37351.4,
+    "usage": {
+      "completion_tokens": 96,
+      "prompt_tokens": 48,
+      "total_tokens": 144,
+      "completion_tokens_details": null,
+      "prompt_tokens_details": null,
+      "decode_tok_s": 2.5956152536489165,
+      "elapsed_ms": 36985.4507
+    },
+    "content": "## MoE 在消费级显卡上高效运行的原因\n\n**核心原理：** MoE 架构虽然拥有庞大的总参数量，但在每次推理时，路由器（Router）只会激活少数几个专家子网络（如 Top-2），实际参与计算的参数量远小于模型的总参数量，因此单次推理的显存占用和计算量大幅降低。\n\n**举例说明：** 例如一个总参数 467B 的 MoE 模型"
+  },
+  "direct_chat_rust": {
+    "elapsed_ms": 22767.9,
+    "usage": {
+      "completion_tokens": 96,
+      "prompt_tokens": 54,
+      "total_tokens": 150,
+      "completion_tokens_details": null,
+      "prompt_tokens_details": null,
+      "decode_tok_s": 4.21689219543215,
+      "elapsed_ms": 22765.5808
+    },
+    "content": "```rust\nfn dot_f32(a: &[f32], b: &[f32]) -> f32 {\n    assert_eq!(a.len(), b.len(), \"slices must have equal length\");\n    a.iter()\n        .zip(b.iter())\n        .map(|(&x, &y)| x * y)\n        .sum()\n}\n```\n\nThis function:\n\n1. **Asserts** that both slices"
+  },
+  "autonomous_tool_agent_35b": {
+    "task": "Use the `hardware_telemetry` tool to inspect our live RTX 4070 Ti SUPER GPU and Rust 3-tier telemetry right now, then report the exact GPU VRAM usage, VRAM hit rate, and decode speed in 2 sentences.",
+    "turns": 2,
+    "elapsed_ms": 77829.96,
+    "final_answer": "Our live RTX 4070 Ti SUPER GPU is currently using 13,900 MiB of VRAM out of 16,376 MiB total, with a VRAM hit rate of 19.92% from the Rust engine's 3-tier telemetry. The current decode speed is 3.92 tokens per second using the Qwen4-35B-A3B-FP8 model on CUDA.",
+    "tool_trace": [
+      {
+        "turn": 1,
+        "tool": "hardware_telemetry",
+        "args": {
+          "include_server": "True"
+        },
+        "result": {
+          "cpu_logical_threads": 24,
+          "python": "3.10.11",
+          "gpu": {
+            "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "vram_used_mib": 13900.0,
+            "vram_total_mib": 16376.0,
+            "util_pct": 27.0,
+            "temp_c": 36.0,
+            "power_w": 38.6
+          },
+          "torch_cuda": {
+            "available": true,
+            "device": "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "bf16_supported": true
+          },
+          "rust_engine_telemetry": {
+            "avg_decode_tok_s": 3.923194641275627,
+            "backend": "qwen4_hyperstream_safetensors",
+            "cpu_rayon_threads": 24,
+            "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+            "is_fp8": true,
+            "logical_pos": 905,
+            "mapped_disk_gib": 56.03374938108027,
+            "model_name": "Qwen4-35B-A3B-FP8",
+            "num_experts": 256,
+            "num_layers": 40,
+            "ple_engram": [
+              {
+                "bytes_read": 2455552,
+                "layer_idx": 1,
+                "lookups": 19184,
+                "shards": 128,
+                "weight_scale": 0.005126953125
+              }
+            ],
+            "quat_memory": {
+              "channels": 32,
+              "evicted_tokens_absorbed": 0,
+              "max_norm_defect_post_snap": 0.0
+            },
+            "tier_store": {
+              "cumulative_cpu_us": 43198607,
+              "cumulative_gpu_us": 5794299,
+              "cumulative_overlap_saved_us": 5279939,
+              "dynamic_evictions": 821,
+              "dynamic_promotions": 1987,
+              "pre_resolved_scale_bytes": 7864320,
+              "ram_budget_bytes": 0,
+              "ram_cached_experts": 0,
+              "ram_used_bytes": 0,
+              "tier0_vram_hits": 76412,
+              "tier1_ram_hits": 0,
+              "tier2_nvme_hits": 307268,
+              "total_experts_cataloged": 10240,
+              "vram_budget_bytes": 7340032000,
+              "vram_cached_experts": 1166,
+              "vram_hit_rate_pct": 19.915554628857382,
+              "vram_used_bytes": 7335837696
+            },
+            "top_k": 8,
+            "total_evicted_tokens": 0,
+            "total_tokens_generated": 220,
+            "ttt_adapter": {
+              "active_vocab_entries": 0,
+              "rank": 32,
+              "revision": 0,
+              "snapshots": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "lean4_verification": {
+    "build_ok": true,
+    "strict_gate_passed": true,
+    "no_sorry": true,
+    "no_admit": true,
+    "no_native_decide": true,
+    "no_custom_axiom": true,
+    "duration_ms": 2369.94,
+    "stdout": "",
+    "stderr": ""
+  },
+  "cuda_sandbox_eval": {
+    "exit_code": 0,
+    "duration_ms": 3448.19,
+    "stdout": "CUDA_OK norm=16320.00 dev=NVIDIA GeForce RTX 4070 Ti SUPER\n",
+    "stderr": ""
+  },
+  "live_35b_ttt_rewrite": {
+    "duration_ms": 1471.7736000000002,
+    "ok": true,
+    "stats": {
+      "active_vocab_entries": 36,
+      "loss_after": 4.168803691864014,
+      "loss_before": 4.178865909576416,
+      "rank": 32,
+      "revision": 1,
+      "steps": 20
+    },
+    "tokens_taught": 6
+  },
+  "rlm_recursive_subcall_35b": {
+    "rlm_chunks_processed": 2,
+    "total_context_chars": 3000,
+    "sub_answers": [
+      {
+        "chunk": 1,
+        "extract": "# Qwen4-35B-A3B Checkpoint Sizes\n\nThe chunk is **truncated** before the complete byte ledger is presented, but the following exact GiB figures are explicitly stated:\n\n- **FP8 non-hot-expert weights**: **~21 GiB** (stated: \"足以完整承接 FP8 全部非热专家权重（~21 GiB）\")\n- **BF16 cold experts (超容量冷专家)**: referenced as offloadable to NVMe, but the exact GiB figure is **not present** in this chunk (text cuts off at \"40 层文本主…\")\n\nThe chunk does **not** provide the total full-model checkpoint sizes for either BF16 or FP8. Those figures"
+      },
+      {
+        "chunk": 2,
+        "extract": "Based on the provided text, the exact GiB sizes are:\n\n- **BF16** (`Qwen/Qwen4-35B-A3B`): **105.85 GiB**\n- **FP8** (`Qwen/Qwen4-35B-A3B-FP8`): **56.05 GiB**"
+      }
+    ]
+  }
+}

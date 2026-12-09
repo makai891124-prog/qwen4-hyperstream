@@ -1,0 +1,219 @@
+{
+  "parity_results": [
+    {
+      "case": "qwen4_bf16_fused3d_cuda",
+      "fp8_mode": false,
+      "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+      "hidden_cosine_sim": 0.999976,
+      "hidden_max_abs_err": 0.009757,
+      "logits_cosine_sim": 0.999972,
+      "logits_max_abs_err": 0.007795,
+      "ref_argmax": 188,
+      "rust_argmax": 188,
+      "argmax_exact_match": true,
+      "tier_telemetry": {
+        "cumulative_cpu_us": 3949,
+        "cumulative_gpu_us": 0,
+        "cumulative_overlap_saved_us": 0,
+        "dynamic_evictions": 0,
+        "dynamic_promotions": 0,
+        "pre_resolved_scale_bytes": 0,
+        "ram_budget_bytes": 16777216,
+        "ram_cached_experts": 55,
+        "ram_used_bytes": 10813440,
+        "tier0_vram_hits": 0,
+        "tier1_ram_hits": 4,
+        "tier2_nvme_hits": 92,
+        "total_experts_cataloged": 64,
+        "vram_budget_bytes": 4194304,
+        "vram_cached_experts": 0,
+        "vram_hit_rate_pct": 0.0,
+        "vram_used_bytes": 0
+      },
+      "ple_telemetry": [
+        {
+          "bytes_read": 3072,
+          "layer_idx": 1,
+          "lookups": 48,
+          "shards": 4,
+          "weight_scale": 1.0
+        }
+      ]
+    },
+    {
+      "case": "qwen4_fp8_block128_cuda",
+      "fp8_mode": true,
+      "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+      "hidden_cosine_sim": 0.999977,
+      "hidden_max_abs_err": 0.010666,
+      "logits_cosine_sim": 0.999975,
+      "logits_max_abs_err": 0.008313,
+      "ref_argmax": 145,
+      "rust_argmax": 145,
+      "argmax_exact_match": true,
+      "tier_telemetry": {
+        "cumulative_cpu_us": 2412,
+        "cumulative_gpu_us": 0,
+        "cumulative_overlap_saved_us": 0,
+        "dynamic_evictions": 0,
+        "dynamic_promotions": 0,
+        "pre_resolved_scale_bytes": 1536,
+        "ram_budget_bytes": 16777216,
+        "ram_cached_experts": 55,
+        "ram_used_bytes": 5406720,
+        "tier0_vram_hits": 0,
+        "tier1_ram_hits": 12,
+        "tier2_nvme_hits": 84,
+        "total_experts_cataloged": 64,
+        "vram_budget_bytes": 4194304,
+        "vram_cached_experts": 0,
+        "vram_hit_rate_pct": 0.0,
+        "vram_used_bytes": 0
+      },
+      "ple_telemetry": [
+        {
+          "bytes_read": 1536,
+          "layer_idx": 1,
+          "lookups": 48,
+          "shards": 4,
+          "weight_scale": 0.02001953125
+        }
+      ]
+    },
+    {
+      "case": "qwen4_fp8_tier2_nvme_only",
+      "fp8_mode": true,
+      "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+      "hidden_cosine_sim": 0.999977,
+      "hidden_max_abs_err": 0.010666,
+      "logits_cosine_sim": 0.999975,
+      "logits_max_abs_err": 0.008313,
+      "ref_argmax": 145,
+      "rust_argmax": 145,
+      "argmax_exact_match": true,
+      "tier_telemetry": {
+        "cumulative_cpu_us": 1589,
+        "cumulative_gpu_us": 0,
+        "cumulative_overlap_saved_us": 0,
+        "dynamic_evictions": 0,
+        "dynamic_promotions": 0,
+        "pre_resolved_scale_bytes": 1536,
+        "ram_budget_bytes": 0,
+        "ram_cached_experts": 0,
+        "ram_used_bytes": 0,
+        "tier0_vram_hits": 0,
+        "tier1_ram_hits": 0,
+        "tier2_nvme_hits": 96,
+        "total_experts_cataloged": 64,
+        "vram_budget_bytes": 0,
+        "vram_cached_experts": 0,
+        "vram_hit_rate_pct": 0.0,
+        "vram_used_bytes": 0
+      },
+      "ple_telemetry": [
+        {
+          "bytes_read": 1536,
+          "layer_idx": 1,
+          "lookups": 48,
+          "shards": 4,
+          "weight_scale": 0.02001953125
+        }
+      ]
+    }
+  ],
+  "tiered_stress_benchmark": {
+    "decode_ms": 244.6949,
+    "decode_steps": 32,
+    "decode_tok_s": 130.7750999305666,
+    "generated_ids": [
+      510,
+      276,
+      264,
+      187,
+      258,
+      142,
+      123,
+      96,
+      429,
+      163,
+      448,
+      357,
+      456,
+      304,
+      180,
+      259,
+      188,
+      301,
+      85,
+      439,
+      77,
+      458,
+      459,
+      67,
+      393,
+      308,
+      227,
+      116,
+      304,
+      219,
+      291,
+      141
+    ],
+    "prefill_ms": 115.1156,
+    "prefill_tokens": 8,
+    "telemetry": {
+      "avg_decode_tok_s": 131.2174519211055,
+      "backend": "qwen4_hyperstream_safetensors",
+      "cpu_rayon_threads": 24,
+      "device": "CUDA:0 (RTX 4070 Ti SUPER sm_89)",
+      "is_fp8": true,
+      "logical_pos": 40,
+      "mapped_disk_gib": 0.012169258669018745,
+      "model_name": "qwen4_fp8_block128_cuda",
+      "num_experts": 16,
+      "num_layers": 4,
+      "ple_engram": [
+        {
+          "bytes_read": 10240,
+          "layer_idx": 1,
+          "lookups": 320,
+          "shards": 4,
+          "weight_scale": 0.02001953125
+        }
+      ],
+      "quat_memory": {
+        "channels": 32,
+        "evicted_tokens_absorbed": 0,
+        "max_norm_defect_post_snap": 0.0
+      },
+      "tier_store": {
+        "cumulative_cpu_us": 13263,
+        "cumulative_gpu_us": 8876,
+        "cumulative_overlap_saved_us": 3536,
+        "dynamic_evictions": 22,
+        "dynamic_promotions": 43,
+        "pre_resolved_scale_bytes": 1536,
+        "ram_budget_bytes": 33554432,
+        "ram_cached_experts": 64,
+        "ram_used_bytes": 6291456,
+        "tier0_vram_hits": 149,
+        "tier1_ram_hits": 491,
+        "tier2_nvme_hits": 0,
+        "total_experts_cataloged": 64,
+        "vram_budget_bytes": 4194304,
+        "vram_cached_experts": 21,
+        "vram_hit_rate_pct": 23.28125,
+        "vram_used_bytes": 4128768
+      },
+      "top_k": 4,
+      "total_evicted_tokens": 0,
+      "total_tokens_generated": 32,
+      "ttt_adapter": {
+        "active_vocab_entries": 0,
+        "rank": 32,
+        "revision": 0,
+        "snapshots": 0
+      }
+    }
+  }
+}

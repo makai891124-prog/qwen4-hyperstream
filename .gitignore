@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+scripts/_build_cuda.bat
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Large synthetic / downloaded model weights (keep only small JSON verification reports!)
+/verification_artifacts/qwen4_bf16_fused3d_cuda/
+/verification_artifacts/qwen4_fp8_block128_cuda/
+/verification_artifacts/qwen4_fp8_tier2_nvme_only/
+/verification_artifacts/*_rust_parity.json
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.part
+
+# Local secrets & IDE
+.env
+.env.*
+*.key
+*.pem
+.vscode/
+.idea/
