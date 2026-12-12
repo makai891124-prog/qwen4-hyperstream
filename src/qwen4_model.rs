@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use crate::config::{Qwen4RootConfig, Qwen4TextConfig};
 use crate::online_ttt::FastWeightAdapter;
-use crate::ple_engram::{grouped_rms_norm_1plus, PleLayer};
+use crate::ple_engram::{grouped_rms_norm_1plus, PleCheckpoint, PleLayer};
 use crate::quat_memory::QuaternionEvictionMemory;
 use crate::safetensors_mmap::SafetensorsMmapStore;
 use crate::tier_store::{DispatchMode, TierTelemetry, TieredExpertStore};
@@ -35,6 +35,10 @@ pub struct RuntimeLimits {
     pub temperature: f32,
     pub top_p: f32,
     pub max_new_tokens: usize,
+    /// Cumulative router probability mass cutoff in `(0.0, 1.0]` (`1.0` = exact Top-8; `< 1.0` prunes tiny tail stragglers).
+    pub router_mass_cutoff: f32,
+    /// Enable native 1,565-tensor `Qwen4-35B-A3B` `MTP` lossless speculative self-drafting.
+    pub enable_mtp_speculative: bool,
 }
 
 impl Default for RuntimeLimits {
@@ -47,6 +51,8 @@ impl Default for RuntimeLimits {
             temperature: 0.6,
             top_p: 0.9,
             max_new_tokens: 2048,
+            router_mass_cutoff: 1.0,
+            enable_mtp_speculative: false,
         }
     }
 }
@@ -155,10 +161,9 @@ struct GatedDeltaNetLayer {
     eps: f64,
     output_gate_sigmoid: bool,
 
-    in_proj_qkv: Tensor, // [2*key_dim + value_dim, hidden]
-    in_proj_z: Tensor,   // [value_dim, hidden]
-    in_proj_b: Tensor,   // [num_v_heads, hidden]
-    in_proj_a: Tensor,   // [num_v_heads, hidden]
+    /// Fused `[in_proj_qkv; in_proj_z; in_proj_b; in_proj_a]` (`[conv_dim + value_dim + 2*num_v_heads, hidden]`):
+    /// Eliminates `30 * 3 = 90` CUDA kernel launches & `90` synchronous PCIe DMA round-trips per token!
+    in_proj_fused: Tensor,
     out_proj: Tensor,    // [hidden, value_dim]
     conv1d_w: Vec<f32>,  // [conv_dim, conv_kernel]
     dt_bias: Vec<f32>,   // [num_v_heads]
@@ -168,6 +173,85 @@ struct GatedDeltaNetLayer {
     // Fixed-size recurrent states (only 2.0 MiB per layer, independent of sequence length!)
     conv_state: Vec<f32>,      // [(conv_kernel - 1) * conv_dim]
     recurrent_state: Vec<f32>, // [num_v_heads * head_k_dim * head_v_dim] in F32
+    saved_conv_t0: Vec<f32>,
+    saved_recurrent_t0: Vec<f32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn deltanet_decay_update_avx2(
+    s_mat: &mut [f32],
+    k_buf: &[f32],
+    q_buf: &[f32],
+    v_raw: &[f32],
+    kv_mem: &mut [f32],
+    delta: &mut [f32],
+    y_t: &mut [f32],
+    dk: usize,
+    dv: usize,
+    decay: f32,
+    beta: f32,
+) {
+    use std::arch::x86_64::*;
+    kv_mem.fill(0.0);
+    let dec_v = _mm256_set1_ps(decay);
+    let sp = s_mat.as_mut_ptr();
+    let kvp = kv_mem.as_mut_ptr();
+
+    for i in 0..dk {
+        let ki_v = _mm256_set1_ps(*k_buf.get_unchecked(i));
+        let row_p = sp.add(i * dv);
+        let mut j = 0usize;
+        while j + 16 <= dv {
+            let s0 = _mm256_mul_ps(_mm256_loadu_ps(row_p.add(j)), dec_v);
+            let s1 = _mm256_mul_ps(_mm256_loadu_ps(row_p.add(j + 8)), dec_v);
+            _mm256_storeu_ps(row_p.add(j), s0);
+            _mm256_storeu_ps(row_p.add(j + 8), s1);
+            let kv0 = _mm256_fmadd_ps(s0, ki_v, _mm256_loadu_ps(kvp.add(j)));
+            let kv1 = _mm256_fmadd_ps(s1, ki_v, _mm256_loadu_ps(kvp.add(j + 8)));
+            _mm256_storeu_ps(kvp.add(j), kv0);
+            _mm256_storeu_ps(kvp.add(j + 8), kv1);
+            j += 16;
+        }
+        while j < dv {
+            let sv = *row_p.add(j) * decay;
+            *row_p.add(j) = sv;
+            *kvp.add(j) += sv * *k_buf.get_unchecked(i);
+            j += 1;
+        }
+    }
+
+    for j in 0..dv {
+        *delta.get_unchecked_mut(j) = (*v_raw.get_unchecked(j) - *kv_mem.get_unchecked(j)) * beta;
+    }
+
+    let dp = delta.as_ptr();
+    let yp = y_t.as_mut_ptr();
+    for i in 0..dk {
+        let ki_v = _mm256_set1_ps(*k_buf.get_unchecked(i));
+        let qi_v = _mm256_set1_ps(*q_buf.get_unchecked(i));
+        let row_p = sp.add(i * dv);
+        let mut j = 0usize;
+        while j + 16 <= dv {
+            let d0 = _mm256_loadu_ps(dp.add(j));
+            let d1 = _mm256_loadu_ps(dp.add(j + 8));
+            let s0 = _mm256_fmadd_ps(ki_v, d0, _mm256_loadu_ps(row_p.add(j)));
+            let s1 = _mm256_fmadd_ps(ki_v, d1, _mm256_loadu_ps(row_p.add(j + 8)));
+            _mm256_storeu_ps(row_p.add(j), s0);
+            _mm256_storeu_ps(row_p.add(j + 8), s1);
+            let y0 = _mm256_fmadd_ps(s0, qi_v, _mm256_loadu_ps(yp.add(j)));
+            let y1 = _mm256_fmadd_ps(s1, qi_v, _mm256_loadu_ps(yp.add(j + 8)));
+            _mm256_storeu_ps(yp.add(j), y0);
+            _mm256_storeu_ps(yp.add(j + 8), y1);
+            j += 16;
+        }
+        while j < dv {
+            let sv = *row_p.add(j) + *k_buf.get_unchecked(i) * *dp.add(j);
+            *row_p.add(j) = sv;
+            *yp.add(j) += sv * *q_buf.get_unchecked(i);
+            j += 1;
+        }
+    }
 }
 
 impl GatedDeltaNetLayer {
@@ -199,6 +283,15 @@ impl GatedDeltaNetLayer {
         let a_log = load_v("A_log")?;
         let a_exp: Vec<f32> = a_log.into_iter().map(|v| v.exp()).collect();
 
+        let w_qkv = load_t("in_proj_qkv.weight", dtype)?;
+        let w_z = load_t("in_proj_z.weight", dtype)?;
+        let w_b = load_t("in_proj_b.weight", dtype)?;
+        let w_a = load_t("in_proj_a.weight", dtype)?;
+        let in_proj_fused = Tensor::cat(&[&w_qkv, &w_z, &w_b, &w_a], 0)?;
+
+        let conv_sz = (conv_kernel.saturating_sub(1)) * conv_dim;
+        let rec_sz = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+
         Ok(Self {
             num_k_heads: cfg.linear_num_key_heads,
             num_v_heads: cfg.linear_num_value_heads,
@@ -210,20 +303,16 @@ impl GatedDeltaNetLayer {
             conv_kernel,
             eps: cfg.rms_norm_eps,
             output_gate_sigmoid: cfg.output_gate_type.eq_ignore_ascii_case("sigmoid"),
-            in_proj_qkv: load_t("in_proj_qkv.weight", dtype)?,
-            in_proj_z: load_t("in_proj_z.weight", dtype)?,
-            in_proj_b: load_t("in_proj_b.weight", dtype)?,
-            in_proj_a: load_t("in_proj_a.weight", dtype)?,
+            in_proj_fused,
             out_proj: load_t("out_proj.weight", dtype)?,
             conv1d_w: load_v("conv1d.weight")?,
             dt_bias: load_v("dt_bias")?,
             a_exp,
             norm_w: load_v("norm.weight")?,
-            conv_state: vec![0.0f32; (conv_kernel.saturating_sub(1)) * conv_dim],
-            recurrent_state: vec![
-                0.0f32;
-                cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim
-            ],
+            conv_state: vec![0.0f32; conv_sz],
+            recurrent_state: vec![0.0f32; rec_sz],
+            saved_conv_t0: vec![0.0f32; conv_sz],
+            saved_recurrent_t0: vec![0.0f32; rec_sz],
         })
     }
 
@@ -232,29 +321,25 @@ impl GatedDeltaNetLayer {
         self.recurrent_state.fill(0.0);
     }
 
-    fn forward(&mut self, x: &Tensor) -> Result<Tensor> {
+    fn rollback_to_t0(&mut self) {
+        self.conv_state.copy_from_slice(&self.saved_conv_t0);
+        self.recurrent_state.copy_from_slice(&self.saved_recurrent_t0);
+    }
+
+    fn forward(&mut self, x: &Tensor, save_t0: bool) -> Result<Tensor> {
         let (_b, seq_len, hidden) = x.dims3()?;
         let device = x.device().clone();
         let dtype = x.dtype();
         let x2 = x.reshape((seq_len, hidden))?;
 
-        let mixed_qkv = x2
-            .matmul(&self.in_proj_qkv.t()?)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let z_vec = x2
-            .matmul(&self.in_proj_z.t()?)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let b_vec = x2
-            .matmul(&self.in_proj_b.t()?)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let a_vec = x2
-            .matmul(&self.in_proj_a.t()?)?
+        let cd = self.conv_dim;
+        let vd = self.value_dim;
+        let nv = self.num_v_heads;
+        let fused_stride = cd + vd + 2 * nv;
+
+        // ONE single cuBLAS GEMM + ONE single PCIe transfer instead of 4!
+        let fused_vec = x2
+            .matmul(&self.in_proj_fused.t()?)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
@@ -262,7 +347,6 @@ impl GatedDeltaNetLayer {
         // 1. Causal depthwise conv1d + SiLU across `conv_dim` channels
         let k = self.conv_kernel;
         let state_len = k.saturating_sub(1);
-        let cd = self.conv_dim;
         let mut conv_out = vec![0.0f32; seq_len * cd];
         for t in 0..seq_len {
             let dst = &mut conv_out[t * cd..(t + 1) * cd];
@@ -271,7 +355,7 @@ impl GatedDeltaNetLayer {
                 for ki in 0..k {
                     let back = k - 1 - ki;
                     let val = if t >= back {
-                        mixed_qkv[(t - back) * cd + c]
+                        fused_vec[(t - back) * fused_stride + c]
                     } else {
                         let need = back - t;
                         if need <= state_len {
@@ -285,20 +369,33 @@ impl GatedDeltaNetLayer {
                 dst[c] = acc / (1.0 + (-acc).exp()); // SiLU
             }
         }
+        // Save t=0 conv_state before advancing to t=1 when running speculative 2-token verify!
+        if save_t0 && seq_len == 2 && state_len > 0 {
+            let keep = state_len - 1;
+            if keep > 0 {
+                self.saved_conv_t0[0..keep * cd].copy_from_slice(&self.conv_state[cd..state_len * cd]);
+            }
+            self.saved_conv_t0[keep * cd..state_len * cd].copy_from_slice(&fused_vec[0..cd]);
+        }
         // Update rolling conv_state
         if state_len > 0 {
             if seq_len >= state_len {
-                self.conv_state
-                    .copy_from_slice(&mixed_qkv[(seq_len - state_len) * cd..seq_len * cd]);
+                for r in 0..state_len {
+                    let src_t = seq_len - state_len + r;
+                    self.conv_state[r * cd..(r + 1) * cd]
+                        .copy_from_slice(&fused_vec[src_t * fused_stride..src_t * fused_stride + cd]);
+                }
             } else {
                 let keep = state_len - seq_len;
                 self.conv_state.copy_within(seq_len * cd..state_len * cd, 0);
-                self.conv_state[keep * cd..state_len * cd].copy_from_slice(&mixed_qkv);
+                for r in 0..seq_len {
+                    self.conv_state[(keep + r) * cd..(keep + r + 1) * cd]
+                        .copy_from_slice(&fused_vec[r * fused_stride..r * fused_stride + cd]);
+                }
             }
         }
 
-        // 2. Exact Gated Delta Rule in F32, parallelized across all `num_v_heads` (32 heads) via Rayon!
-        let nv = self.num_v_heads;
+        // 2. Exact Gated Delta Rule in F32, parallelized across all `num_v_heads` (32 heads) via Rayon + AVX2/FMA!
         let nk = self.num_k_heads;
         let dk = self.head_k_dim;
         let dv = self.head_v_dim;
@@ -308,13 +405,18 @@ impl GatedDeltaNetLayer {
         let out_sig = self.output_gate_sigmoid;
         let state_stride = dk * dv;
 
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
         let mut core_out = vec![0.0f32; seq_len * self.value_dim];
-        // Compute each value head independently in parallel
         let head_results: Vec<Vec<f32>> = self
             .recurrent_state
             .par_chunks_mut(state_stride)
+            .zip(self.saved_recurrent_t0.par_chunks_mut(state_stride))
             .enumerate()
-            .map(|(vh, s_mat)| {
+            .map(|(vh, (s_mat, s_save_t0))| {
                 let kh = vh / v_per_k;
                 let a_e = self.a_exp[vh];
                 let dt_b = self.dt_bias[vh];
@@ -326,12 +428,12 @@ impl GatedDeltaNetLayer {
                 let mut delta = vec![0.0f32; dv];
 
                 for t in 0..seq_len {
+                    let t_fbase = t * fused_stride;
                     let frame = &conv_out[t * cd..(t + 1) * cd];
                     let q_raw = &frame[kh * dk..(kh + 1) * dk];
                     let k_raw = &frame[self.key_dim + kh * dk..self.key_dim + (kh + 1) * dk];
                     let v_raw = &frame[2 * self.key_dim + vh * dv..2 * self.key_dim + (vh + 1) * dv];
 
-                    // L2-norm q & k (eps=1e-6), scale q by 1/sqrt(dk)
                     let q_inv = 1.0f32
                         / (q_raw.iter().map(|&v| v * v).sum::<f32>() + 1e-6).sqrt();
                     let k_inv = 1.0f32
@@ -341,10 +443,9 @@ impl GatedDeltaNetLayer {
                         k_buf[i] = k_raw[i] * k_inv;
                     }
 
-                    // beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias)
-                    let b_val = b_vec[t * nv + vh];
+                    let b_val = fused_vec[t_fbase + cd + vd + vh];
                     let beta = 1.0f32 / (1.0 + (-b_val).exp());
-                    let sp_in = a_vec[t * nv + vh] + dt_b;
+                    let sp_in = fused_vec[t_fbase + cd + vd + nv + vh] + dt_b;
                     let softplus = if sp_in > 20.0 {
                         sp_in
                     } else {
@@ -352,38 +453,75 @@ impl GatedDeltaNetLayer {
                     };
                     let decay = (-a_e * softplus).exp();
 
-                    // Decay state & compute kv_mem = S^T @ k
-                    kv_mem.fill(0.0);
-                    for i in 0..dk {
-                        let ki = k_buf[i];
-                        let row = &mut s_mat[i * dv..(i + 1) * dv];
-                        for j in 0..dv {
-                            let sv = row[j] * decay;
-                            row[j] = sv;
-                            kv_mem[j] += sv * ki;
-                        }
-                    }
-
-                    // delta = (v - kv_mem) * beta; S += k * delta^T; out = S^T @ q
-                    for j in 0..dv {
-                        delta[j] = (v_raw[j] - kv_mem[j]) * beta;
-                    }
                     let y_t = &mut h_out[t * dv..(t + 1) * dv];
-                    for i in 0..dk {
-                        let ki = k_buf[i];
-                        let qi = q_buf[i];
-                        let row = &mut s_mat[i * dv..(i + 1) * dv];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        unsafe {
+                            deltanet_decay_update_avx2(
+                                s_mat, &k_buf, &q_buf, v_raw, &mut kv_mem, &mut delta, y_t, dk, dv,
+                                decay, beta,
+                            );
+                        }
+                    } else {
+                        kv_mem.fill(0.0);
+                        for i in 0..dk {
+                            let ki = k_buf[i];
+                            let row = &mut s_mat[i * dv..(i + 1) * dv];
+                            for j in 0..dv {
+                                let sv = row[j] * decay;
+                                row[j] = sv;
+                                kv_mem[j] += sv * ki;
+                            }
+                        }
                         for j in 0..dv {
-                            let sv = row[j] + ki * delta[j];
-                            row[j] = sv;
-                            y_t[j] += sv * qi;
+                            delta[j] = (v_raw[j] - kv_mem[j]) * beta;
+                        }
+                        for i in 0..dk {
+                            let ki = k_buf[i];
+                            let qi = q_buf[i];
+                            let row = &mut s_mat[i * dv..(i + 1) * dv];
+                            for j in 0..dv {
+                                let sv = row[j] + ki * delta[j];
+                                row[j] = sv;
+                                y_t[j] += sv * qi;
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let _ = use_avx2;
+                        kv_mem.fill(0.0);
+                        for i in 0..dk {
+                            let ki = k_buf[i];
+                            let row = &mut s_mat[i * dv..(i + 1) * dv];
+                            for j in 0..dv {
+                                let sv = row[j] * decay;
+                                row[j] = sv;
+                                kv_mem[j] += sv * ki;
+                            }
+                        }
+                        for j in 0..dv {
+                            delta[j] = (v_raw[j] - kv_mem[j]) * beta;
+                        }
+                        for i in 0..dk {
+                            let ki = k_buf[i];
+                            let qi = q_buf[i];
+                            let row = &mut s_mat[i * dv..(i + 1) * dv];
+                            for j in 0..dv {
+                                let sv = row[j] + ki * delta[j];
+                                row[j] = sv;
+                                y_t[j] += sv * qi;
+                            }
                         }
                     }
 
-                    // RMSNormGated (uses `weight` directly, NOT `1 + weight`!)
+                    if save_t0 && seq_len == 2 && t == 0 {
+                        s_save_t0.copy_from_slice(s_mat);
+                    }
+
                     let ms = y_t.iter().map(|&v| v * v).sum::<f32>() / (dv as f32);
                     let inv_rms = 1.0f32 / (ms + eps_f32).sqrt();
-                    let z_t = &z_vec[t * self.value_dim + vh * dv..t * self.value_dim + (vh + 1) * dv];
+                    let z_t = &fused_vec[t_fbase + cd + vh * dv..t_fbase + cd + (vh + 1) * dv];
                     for j in 0..dv {
                         let g_act = if out_sig {
                             1.0f32 / (1.0 + (-z_t[j]).exp())
@@ -446,6 +584,17 @@ struct QsaFullAttentionLayer {
     tail_cos: Vec<Vec<f32>>,
     tail_sin: Vec<Vec<f32>>,
     total_seen_tokens: usize,
+    saved_t0: Option<QsaT0Checkpoint>,
+}
+
+#[derive(Clone, Debug)]
+struct QsaT0Checkpoint {
+    kv_len_t0: usize,
+    compressed_k_len_t0: usize,
+    tail_keys_t0: Vec<Vec<f32>>,
+    tail_cos_t0: Vec<Vec<f32>>,
+    tail_sin_t0: Vec<Vec<f32>>,
+    total_seen_t0: usize,
 }
 
 impl QsaFullAttentionLayer {
@@ -456,7 +605,16 @@ impl QsaFullAttentionLayer {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
-        let p = format!("layers.{}.self_attn", layer_idx);
+        Self::load_with_prefix(cfg, &format!("layers.{}.self_attn", layer_idx), store, device, dtype)
+    }
+
+    fn load_with_prefix(
+        cfg: &Qwen4TextConfig,
+        p: &str,
+        store: &SafetensorsMmapStore,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Self> {
         let load_t = |name: &str, dt: DType| -> Result<Tensor> {
             let k = store
                 .resolve_key(&format!("{}.{}", p, name))
@@ -488,6 +646,7 @@ impl QsaFullAttentionLayer {
             tail_cos: Vec::new(),
             tail_sin: Vec::new(),
             total_seen_tokens: 0,
+            saved_t0: None,
         })
     }
 
@@ -498,6 +657,29 @@ impl QsaFullAttentionLayer {
         self.tail_cos.clear();
         self.tail_sin.clear();
         self.total_seen_tokens = 0;
+        self.saved_t0 = None;
+    }
+
+    fn rollback_to_t0(&mut self) -> Result<()> {
+        if let Some(ck) = self.saved_t0.take() {
+            if let Some((k, v)) = self.kv_cache.take() {
+                let len = k.dim(2)?;
+                if ck.kv_len_t0 < len && ck.kv_len_t0 > 0 {
+                    self.kv_cache = Some((
+                        k.narrow(2, 0, ck.kv_len_t0)?,
+                        v.narrow(2, 0, ck.kv_len_t0)?,
+                    ));
+                } else {
+                    self.kv_cache = Some((k, v));
+                }
+            }
+            self.compressed_k_blocks.truncate(ck.compressed_k_len_t0);
+            self.tail_keys = ck.tail_keys_t0;
+            self.tail_cos = ck.tail_cos_t0;
+            self.tail_sin = ck.tail_sin_t0;
+            self.total_seen_tokens = ck.total_seen_t0;
+        }
+        Ok(())
     }
 
     fn kv_len(&self) -> usize {
@@ -535,6 +717,8 @@ impl QsaFullAttentionLayer {
         sin_f32: &[f32],  // [seq_len * rotary_dim]
         past_len: usize,
         seq_len: usize,
+        save_t0: bool,
+        kv_len_after_t0: usize,
     ) -> Result<Vec<Vec<usize>>> {
         let qk = x2.matmul(&self.index_qk_proj.t()?)?; // [seq_len, (idx_n_heads+1)*idx_head_dim]
         let q_len = self.idx_n_heads * self.idx_head_dim;
@@ -598,6 +782,16 @@ impl QsaFullAttentionLayer {
                 self.tail_cos.clear();
                 self.tail_sin.clear();
             }
+            if save_t0 && seq_len == 2 && t == 0 {
+                self.saved_t0 = Some(QsaT0Checkpoint {
+                    kv_len_t0: kv_len_after_t0,
+                    compressed_k_len_t0: self.compressed_k_blocks.len(),
+                    tail_keys_t0: self.tail_keys.clone(),
+                    tail_cos_t0: self.tail_cos.clone(),
+                    tail_sin_t0: self.tail_sin.clone(),
+                    total_seen_t0: past_len + 1,
+                });
+            }
         }
 
         let num_total_blocks = self.compressed_k_blocks.len() / d;
@@ -657,6 +851,7 @@ impl QsaFullAttentionLayer {
         Ok(selected_per_q)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &mut self,
         x: &Tensor,
@@ -666,6 +861,7 @@ impl QsaFullAttentionLayer {
         sin_f32: &[f32],
         sink: usize,
         window: usize,
+        save_t0: bool,
     ) -> Result<(Tensor, usize)> {
         let (_b, seq_len, hidden) = x.dims3()?;
         let dtype = x.dtype();
@@ -710,14 +906,22 @@ impl QsaFullAttentionLayer {
         };
         self.kv_cache = Some((k_all, v_all));
         let evicted = self.enforce_kv_window(sink, window)?;
+        let kv_len = self.kv_len();
+        let kv_len_after_t0 = kv_len.saturating_sub(seq_len.saturating_sub(1));
 
         // Always update QSA indexer state (and use sparse mask whenever kv_len exceeds budget!)
-        let selected_indices =
-            self.run_indexer_select(&x2, cos_f32, sin_f32, self.total_seen_tokens, seq_len)?;
+        let selected_indices = self.run_indexer_select(
+            &x2,
+            cos_f32,
+            sin_f32,
+            self.total_seen_tokens,
+            seq_len,
+            save_t0,
+            kv_len_after_t0,
+        )?;
         self.total_seen_tokens += seq_len;
 
         let (k_act, v_act) = self.kv_cache.as_ref().unwrap();
-        let kv_len = k_act.dim(2)?;
 
         // Repeat KV for GQA (16 / 2 = 8)
         let n_rep = self.n_head / self.n_kv_head;
@@ -777,9 +981,10 @@ enum AttnBlock {
 }
 
 struct SharedExpertMlp {
-    gate_proj: Tensor,        // [inter, hidden]
-    up_proj: Tensor,          // [inter, hidden]
-    down_proj: Tensor,        // [hidden, inter]
+    inter: usize,
+    /// Fused `[gate_proj; up_proj]` (`[2 * inter, hidden]`): saves `40` CUDA kernel launches per token!
+    gate_up_proj: Tensor,
+    down_proj: Tensor,          // [hidden, inter]
     shared_expert_gate: Tensor, // [1, hidden]
 }
 
@@ -790,28 +995,175 @@ impl SharedExpertMlp {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
-        let p = format!("layers.{}.mlp", layer_idx);
+        Self::load_with_prefix(&format!("layers.{}.mlp", layer_idx), store, device, dtype)
+    }
+
+    fn load_with_prefix(
+        p: &str,
+        store: &SafetensorsMmapStore,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Self> {
         let load_t = |name: &str| -> Result<Tensor> {
             let k = store
                 .resolve_key(&format!("{}.{}", p, name))
                 .with_context(|| format!("missing {}.{}", p, name))?;
             store.load_tensor(&k, device, dtype)
         };
+        let gate_proj = load_t("shared_expert.gate_proj.weight")?;
+        let up_proj = load_t("shared_expert.up_proj.weight")?;
+        let inter = gate_proj.dim(0)?;
+        let gate_up_proj = Tensor::cat(&[&gate_proj, &up_proj], 0)?;
         Ok(Self {
-            gate_proj: load_t("shared_expert.gate_proj.weight")?,
-            up_proj: load_t("shared_expert.up_proj.weight")?,
+            inter,
+            gate_up_proj,
             down_proj: load_t("shared_expert.down_proj.weight")?,
             shared_expert_gate: load_t("shared_expert_gate.weight")?,
         })
     }
 
     fn forward(&self, x2: &Tensor) -> Result<Tensor> {
-        let g = candle_nn::ops::silu(&x2.matmul(&self.gate_proj.t()?)?)?;
-        let u = x2.matmul(&self.up_proj.t()?)?;
+        let gu = x2.matmul(&self.gate_up_proj.t()?)?;
+        let g = candle_nn::ops::silu(&gu.narrow(1, 0, self.inter)?)?;
+        let u = gu.narrow(1, self.inter, self.inter)?;
         let out = (g * u)?.matmul(&self.down_proj.t()?)?;
         let sg = candle_nn::ops::sigmoid(&x2.matmul(&self.shared_expert_gate.t()?)?)?;
         Ok(out.broadcast_mul(&sg)?)
     }
+}
+
+/// Official `Qwen4-35B-A3B` 1,565-Tensor `MTP` (`Multi-Token Prediction`) Lossless Self-Drafting Head.
+/// Implements exact 4-stream per-channel fusion (`Formula A`):
+///   `mtp_in_s = RMSNorm_{1+}(hyper_s) @ fc_hidden^T + RMSNorm_{1+}(embed(tok_{t+1})) @ fc_embedding^T`
+pub struct MtpSpeculativeHead {
+    eps: f64,
+    pre_fc_norm_embedding: Tensor, // [hidden] F32
+    pre_fc_norm_hidden: Tensor,    // [4 * hidden] F32
+    fc_embedding: Tensor,          // [hidden, hidden]
+    fc_hidden: Tensor,             // [hidden, hidden]
+    attn_hc: GatedResidual,
+    attn: QsaFullAttentionLayer,
+    mlp_hc: GatedResidual,
+    router_w: Tensor,              // [num_experts, hidden]
+    shared_expert: SharedExpertMlp,
+    hc_mixer: GatedResidual,
+    mtp_expert_layer_idx: usize,
+    mtp_pos: usize,
+}
+
+impl MtpSpeculativeHead {
+    fn try_load(
+        cfg: &Qwen4TextConfig,
+        store: &SafetensorsMmapStore,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Option<Self>> {
+        if !store.contains("mtp.fc_hidden.weight") || !store.contains("mtp.fc_embedding.weight") {
+            return Ok(None);
+        }
+        let load_raw = |k: &str, dt: DType| -> Result<Tensor> {
+            let rk = store.resolve_key(k).with_context(|| format!("missing {}", k))?;
+            store.load_tensor(&rk, device, dt)
+        };
+        let head = Self {
+            eps: cfg.rms_norm_eps,
+            pre_fc_norm_embedding: load_raw("mtp.pre_fc_norm_embedding.weight", DType::F32)?,
+            pre_fc_norm_hidden: load_raw("mtp.pre_fc_norm_hidden.weight", DType::F32)?,
+            fc_embedding: load_raw("mtp.fc_embedding.weight", dtype)?,
+            fc_hidden: load_raw("mtp.fc_hidden.weight", dtype)?,
+            attn_hc: GatedResidual::load(
+                store,
+                "mtp.layers.0.attn_hyper_connection",
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                true,
+                device,
+                dtype,
+            )?,
+            attn: QsaFullAttentionLayer::load_with_prefix(
+                cfg,
+                "mtp.layers.0.self_attn",
+                store,
+                device,
+                dtype,
+            )?,
+            mlp_hc: GatedResidual::load(
+                store,
+                "mtp.layers.0.mlp_hyper_connection",
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                true,
+                device,
+                dtype,
+            )?,
+            router_w: load_raw("mtp.layers.0.mlp.gate.weight", dtype)?,
+            shared_expert: SharedExpertMlp::load_with_prefix(
+                "mtp.layers.0.mlp",
+                store,
+                device,
+                dtype,
+            )?,
+            hc_mixer: GatedResidual::load(
+                store,
+                "mtp.hyper_connection_mixer",
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+                false,
+                device,
+                dtype,
+            )?,
+            mtp_expert_layer_idx: cfg.num_hidden_layers,
+            mtp_pos: 0,
+        };
+        Ok(Some(head))
+    }
+
+    fn reset_cache(&mut self) {
+        self.attn.reset_cache();
+        self.mtp_pos = 0;
+    }
+}
+
+#[inline]
+fn route_experts_with_mass_cutoff(
+    probs_t: &[f32],
+    top_k: usize,
+    norm_topk: bool,
+    mass_cutoff: f32,
+) -> Vec<(usize, f32)> {
+    let mut pairs: Vec<(usize, f32)> = probs_t.iter().copied().enumerate().collect();
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    pairs.truncate(top_k);
+    if norm_topk {
+        let sum: f32 = pairs.iter().map(|&(_, w)| w).sum::<f32>().max(1e-12);
+        for (_, w) in &mut pairs {
+            *w /= sum;
+        }
+    }
+    if mass_cutoff < 0.9999 && pairs.len() > 2 {
+        let mut cum = 0.0f32;
+        let mut keep_n = pairs.len();
+        for (idx, &(_, w)) in pairs.iter().enumerate() {
+            cum += w;
+            if idx + 1 >= 2 && cum >= mass_cutoff {
+                keep_n = idx + 1;
+                break;
+            }
+        }
+        if keep_n < pairs.len() {
+            pairs.truncate(keep_n);
+            if norm_topk {
+                let rsum: f32 = pairs.iter().map(|&(_, w)| w).sum::<f32>().max(1e-12);
+                for (_, w) in &mut pairs {
+                    *w /= rsum;
+                }
+            }
+        }
+    }
+    pairs
 }
 
 struct Qwen4DecoderLayer {
@@ -839,6 +1191,10 @@ pub struct Qwen4HyperStreamModel {
     hc_mixer: GatedResidual,
     lm_head: Tensor, // [vocab_size, hidden_size] on Tier 0 GPU
     inv_freq: Vec<f32>,
+    pub mtp_head: Option<MtpSpeculativeHead>,
+    last_pre_mixer_hyper: Option<Tensor>, // [1, 1, 8192]
+    pending_mtp_catchup: Option<(Tensor, u32)>,
+    saved_ple_t0: Vec<(usize, PleCheckpoint)>,
 
     pub logical_pos: usize,
     pub total_evicted_tokens: u64,
@@ -848,6 +1204,8 @@ pub struct Qwen4HyperStreamModel {
     eviction_hidden_ring: Vec<Vec<f32>>,
     pub total_tokens_generated: u64,
     pub total_decode_ms: f64,
+    pub mtp_drafted_steps: u64,
+    pub mtp_accepted_tokens: u64,
 }
 
 impl Qwen4HyperStreamModel {
@@ -996,19 +1354,22 @@ impl Qwen4HyperStreamModel {
             .map(|i| (1.0 / theta.powf((2 * i) as f64 / (rdim as f64))) as f32)
             .collect();
 
+        let mtp_head = MtpSpeculativeHead::try_load(&cfg, &store, &device, compute_dtype)?;
+
         let model_name = model_dir
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Qwen4-35B-A3B".to_string());
 
         println!(
-            "[qwen4-hyperstream] Mounted '{}' ({} shards, {:.2} GiB mmap, fp8={}, {}L, {} experts) in {:.2}s",
+            "[qwen4-hyperstream] Mounted '{}' ({} shards, {:.2} GiB mmap, fp8={}, {}L, {} experts, mtp={}) in {:.2}s",
             model_name,
             store.shard_paths.len(),
             (store.total_mapped_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
             is_fp8,
             cfg.num_hidden_layers,
             cfg.num_experts,
+            mtp_head.is_some(),
             t0.elapsed().as_secs_f64()
         );
 
@@ -1027,12 +1388,18 @@ impl Qwen4HyperStreamModel {
             hc_mixer,
             lm_head,
             inv_freq,
+            mtp_head,
+            last_pre_mixer_hyper: None,
+            pending_mtp_catchup: None,
+            saved_ple_t0: Vec::new(),
             logical_pos: 0,
             total_evicted_tokens: 0,
             limits: RuntimeLimits::default(),
             eviction_hidden_ring: Vec::new(),
             total_tokens_generated: 0,
             total_decode_ms: 0.0,
+            mtp_drafted_steps: 0,
+            mtp_accepted_tokens: 0,
         })
     }
 
@@ -1046,6 +1413,12 @@ impl Qwen4HyperStreamModel {
                 AttnBlock::FullQsa(qsa) => qsa.reset_cache(),
             }
         }
+        if let Some(mtp) = &mut self.mtp_head {
+            mtp.reset_cache();
+        }
+        self.last_pre_mixer_hyper = None;
+        self.pending_mtp_catchup = None;
+        self.saved_ple_t0.clear();
         self.logical_pos = 0;
         self.total_evicted_tokens = 0;
         self.eviction_hidden_ring.clear();
@@ -1077,11 +1450,36 @@ impl Qwen4HyperStreamModel {
 
     /// Forward pass returning `(last_hidden_f32 [H], final_logits_f32 [V])` for the last token.
     pub fn forward_tokens(&mut self, input_ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (last_h, logits, _) = self.forward_core(input_ids, false)?;
+        Ok((last_h, logits))
+    }
+
+    fn project_logits_with_ttt(&self, h_vec: &[f32]) -> Result<Vec<f32>> {
+        let h = self.cfg.hidden_size;
+        let h_t = Tensor::from_slice(h_vec, (1, h), &self.device)?.to_dtype(self.compute_dtype)?;
+        let mut logits = h_t
+            .matmul(&self.lm_head.t()?)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        if self.limits.enable_ttt_adapter && !self.fast_adapter.is_empty() {
+            self.fast_adapter.apply_to_logits(h_vec, &mut logits);
+        }
+        Ok(logits)
+    }
+
+    /// Unified core forward pass. When `speculative_pair == true` (`input_ids.len() == 2`),
+    /// saves exact `t = 0` checkpoints across all stateful layers and returns optional `pos0_logits`.
+    fn forward_core(
+        &mut self,
+        input_ids: &[u32],
+        speculative_pair: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>, Option<(Vec<f32>, Tensor, Tensor)>)> {
         let t0 = Instant::now();
         let seq_len = input_ids.len();
         let h = self.cfg.hidden_size;
+        let hc_h = self.cfg.hc_count * h;
 
-        // 1. Zero-VRAM lookup of token embeddings directly from mmap!
         let mut emb_buf = Vec::with_capacity(seq_len * h);
         for &tok in input_ids {
             let row = self.store.lookup_embed_row(&self.embed_key, tok as usize, h)?;
@@ -1090,34 +1488,52 @@ impl Qwen4HyperStreamModel {
         let inputs_embeds = Tensor::from_vec(emb_buf, (1, seq_len, h), &self.device)?
             .to_dtype(self.compute_dtype)?;
 
-        // 2. Replicate across `hc_count = 4` hyper-connection streams: [1, seq_len, 4 * H]
         let mut hidden_states = inputs_embeds.repeat((1, 1, self.cfg.hc_count))?;
-
-        // 3. Position RoPE tables for [logical_pos .. logical_pos + seq_len]
         let (cos_t, sin_t, cos_f32, sin_f32) = self.compute_rope_cos_sin(self.logical_pos, seq_len)?;
 
-        // 4. Pass through all 40 hybrid layers (30x Gated DeltaNet + 10x QSA + 40x Hybrid Parallel MoE)
         let mut max_evicted = 0usize;
         let eps = self.cfg.rms_norm_eps;
         let top_k = self.cfg.num_experts_per_tok;
         let norm_topk = self.cfg.norm_topk_prob;
+        let mass_cutoff = self.limits.router_mass_cutoff;
         let sink = self.limits.kv_sink_tokens;
         let window = self.limits.kv_window_tokens;
 
+        if speculative_pair {
+            self.saved_ple_t0.clear();
+        }
+
         for layer in &mut self.layers {
-            // Optional Per-Layer N-gram Embedding (Layer 1 / 1-indexed Layer 2)
             if let Some(ple) = &mut layer.ple {
-                let ple_delta = ple.forward(&hidden_states, input_ids, eps)?;
-                hidden_states = (hidden_states + ple_delta)?;
+                if speculative_pair && seq_len == 2 {
+                    let hs0 = hidden_states.narrow(1, 0, 1)?;
+                    let hs1 = hidden_states.narrow(1, 1, 1)?;
+                    let d0 = ple.forward(&hs0, &input_ids[0..1], eps)?;
+                    let ck = ple.save_checkpoint();
+                    self.saved_ple_t0.push((layer.layer_idx, ck));
+                    let d1 = ple.forward(&hs1, &input_ids[1..2], eps)?;
+                    let ple_delta = Tensor::cat(&[&d0, &d1], 1)?;
+                    hidden_states = (hidden_states + ple_delta)?;
+                } else {
+                    let ple_delta = ple.forward(&hidden_states, input_ids, eps)?;
+                    hidden_states = (hidden_states + ple_delta)?;
+                }
             }
 
-            // Attention Hyper-Connection
             let (attn_in, attn_inj) = layer.attn_hc.forward(&hidden_states)?;
             let attn_out = match &mut layer.attn {
-                AttnBlock::Linear(lin) => lin.forward(&attn_in)?,
+                AttnBlock::Linear(lin) => lin.forward(&attn_in, speculative_pair)?,
                 AttnBlock::FullQsa(qsa) => {
-                    let (out, ev) =
-                        qsa.forward(&attn_in, &cos_t, &sin_t, &cos_f32, &sin_f32, sink, window)?;
+                    let (out, ev) = qsa.forward(
+                        &attn_in,
+                        &cos_t,
+                        &sin_t,
+                        &cos_f32,
+                        &sin_f32,
+                        sink,
+                        window,
+                        speculative_pair,
+                    )?;
                     if ev > max_evicted {
                         max_evicted = ev;
                     }
@@ -1128,11 +1544,9 @@ impl Qwen4HyperStreamModel {
                 .attn_hc
                 .combine(&hidden_states, &attn_out, attn_inj.as_ref().unwrap())?;
 
-            // MLP Hyper-Connection
             let (mlp_in, mlp_inj) = layer.mlp_hc.forward(&hidden_states)?;
             let mlp_in_2d = mlp_in.reshape((seq_len, h))?;
 
-            // Router Top-K on GPU -> Softmax -> Normalize
             let router_logits = mlp_in_2d
                 .matmul(&layer.router_w.t()?)?
                 .to_dtype(DType::F32)?;
@@ -1144,30 +1558,18 @@ impl Qwen4HyperStreamModel {
             let mut assignments: Vec<Vec<(usize, f32)>> = Vec::with_capacity(seq_len);
             for t in 0..seq_len {
                 let probs_t = &router_probs[t * num_exp..(t + 1) * num_exp];
-                let mut pairs: Vec<(usize, f32)> = probs_t.iter().copied().enumerate().collect();
-                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-                pairs.truncate(top_k);
-                if norm_topk {
-                    let sum: f32 = pairs.iter().map(|&(_, w)| w).sum::<f32>().max(1e-12);
-                    for (_, w) in &mut pairs {
-                        *w /= sum;
-                    }
-                }
-                assignments.push(pairs);
+                assignments.push(route_experts_with_mass_cutoff(
+                    probs_t,
+                    top_k,
+                    norm_topk,
+                    mass_cutoff,
+                ));
             }
 
-            // Host mirror for CPU Rayon+AVX2 cold experts
-            let x_cpu = mlp_in_2d
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-
-            // Shared expert (GPU Tier 0) + Routed experts (GPU Tier 0 || CPU 24T AVX2 Tier 1/2!)
             let shared_out = layer.shared_expert.forward(&mlp_in_2d)?;
             let routed_out = self.expert_store.forward_routed_experts_hybrid(
                 layer.layer_idx,
                 &mlp_in_2d,
-                &x_cpu,
                 &assignments,
             )?;
             let mlp_out = (routed_out + shared_out)?.reshape((1, seq_len, h))?;
@@ -1177,11 +1579,17 @@ impl Qwen4HyperStreamModel {
                 .combine(&hidden_states, &mlp_out, mlp_inj.as_ref().unwrap())?;
         }
 
-        // 5. Final Hyper-Connection Mixer -> `[1, seq_len, hidden_size]`
+        // If prompt prefill (`seq_len >= 2` & `!speculative_pair`) and MTP speculative is enabled,
+        // warm MTP's causal KV cache on `(hidden_states[:, 0..seq_len-1], input_ids[1..seq_len])`!
+        if !speculative_pair && seq_len >= 2 && self.limits.enable_mtp_speculative && self.mtp_head.is_some() {
+            let pre_hyper_prefix = hidden_states.narrow(1, 0, seq_len - 1)?;
+            let _ = self.run_mtp_forward(&pre_hyper_prefix, &input_ids[1..seq_len])?;
+        }
+        self.last_pre_mixer_hyper = Some(hidden_states.narrow(1, seq_len - 1, 1)?.reshape((1, 1, hc_h))?);
+
         let (mixed_final, _) = self.hc_mixer.forward(&hidden_states)?;
         self.logical_pos += seq_len;
 
-        // Update SU(2) Quaternion Eviction Memory when QSA KV cache evicts old tokens
         let final_f32_all = mixed_final
             .to_dtype(DType::F32)?
             .flatten_all()?
@@ -1201,7 +1609,6 @@ impl Qwen4HyperStreamModel {
             }
         }
 
-        // Last token hidden state (+ optional SU(2) Quaternion memory residual readout)
         let mut last_h = final_f32_all[(seq_len - 1) * h..seq_len * h].to_vec();
         if self.limits.enable_quat_memory && self.quat_mem.evicted_tokens_absorbed > 0 {
             let q_delta = self.quat_mem.readout_delta();
@@ -1210,23 +1617,173 @@ impl Qwen4HyperStreamModel {
             }
         }
 
-        // 6. LM Head projection -> `[vocab_size]` + optional Live In-Place TTT Fast-Weight delta!
-        let last_h_t = Tensor::from_slice(&last_h, (1, h), &self.device)?.to_dtype(self.compute_dtype)?;
-        let mut logits = last_h_t
-            .matmul(&self.lm_head.t()?)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        let logits = self.project_logits_with_ttt(&last_h)?;
 
-        if self.limits.enable_ttt_adapter && !self.fast_adapter.is_empty() {
-            self.fast_adapter.apply_to_logits(&last_h, &mut logits);
-        }
+        let spec_extra = if speculative_pair && seq_len == 2 {
+            let mut pos0_h = final_f32_all[0..h].to_vec();
+            if self.limits.enable_quat_memory && self.quat_mem.evicted_tokens_absorbed > 0 {
+                let q_delta = self.quat_mem.readout_delta();
+                for j in 0..h {
+                    pos0_h[j] += q_delta[j];
+                }
+            }
+            let pos0_logits = self.project_logits_with_ttt(&pos0_h)?;
+            let hyper0 = hidden_states.narrow(1, 0, 1)?.reshape((1, 1, hc_h))?;
+            let hyper1 = hidden_states.narrow(1, 1, 1)?.reshape((1, 1, hc_h))?;
+            Some((pos0_logits, hyper0, hyper1))
+        } else {
+            None
+        };
 
-        if seq_len == 1 {
+        if seq_len == 1 && !speculative_pair {
             self.total_tokens_generated += 1;
             self.total_decode_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
-        Ok((last_h, logits))
+        Ok((last_h, logits, spec_extra))
+    }
+
+    fn rollback_second_token(&mut self) -> Result<()> {
+        for layer in &mut self.layers {
+            match &mut layer.attn {
+                AttnBlock::Linear(lin) => lin.rollback_to_t0(),
+                AttnBlock::FullQsa(qsa) => qsa.rollback_to_t0()?,
+            }
+        }
+        for (l_idx, ck) in &self.saved_ple_t0 {
+            if let Some(ple) = &mut self.layers[*l_idx].ple {
+                ple.restore_checkpoint(ck);
+            }
+        }
+        self.logical_pos = self.logical_pos.saturating_sub(1);
+        let _ = self.eviction_hidden_ring.pop();
+        Ok(())
+    }
+
+    /// Runs the 1-layer official `MTP` head on `(pre_mixer_hyper [1, K, 8192], next_tokens [K])`
+    /// using verified `Formula A` (`nh4 @ fc_hidden^T + ne @ fc_embedding^T`) and returns last `[H]`.
+    fn run_mtp_forward(&mut self, pre_mixer_hyper: &Tensor, next_tokens: &[u32]) -> Result<Vec<f32>> {
+        let k_len = next_tokens.len();
+        let h = self.cfg.hidden_size;
+        let hc = self.cfg.hc_count;
+        let top_k = self.cfg.num_experts_per_tok;
+        let norm_topk = self.cfg.norm_topk_prob;
+        let mass_cutoff = self.limits.router_mass_cutoff;
+        let sink = self.limits.kv_sink_tokens;
+        let window = self.limits.kv_window_tokens;
+
+        let mut emb_buf = Vec::with_capacity(k_len * h);
+        for &tok in next_tokens {
+            let row = self.store.lookup_embed_row(&self.embed_key, tok as usize, h)?;
+            emb_buf.extend_from_slice(&row);
+        }
+        let emb_t = Tensor::from_vec(emb_buf, (1, k_len, h), &self.device)?.to_dtype(self.compute_dtype)?;
+
+        let mtp_pos = self.mtp_head.as_ref().unwrap().mtp_pos;
+        let (cos_t, sin_t, cos_f32, sin_f32) = self.compute_rope_cos_sin(mtp_pos, k_len)?;
+
+        let mtp = self.mtp_head.as_mut().unwrap();
+        let ne = grouped_rms_norm_1plus(&emb_t, &mtp.pre_fc_norm_embedding, 1, h, mtp.eps)?
+            .reshape((k_len, h))?
+            .matmul(&mtp.fc_embedding.t()?)?
+            .reshape((1, k_len, 1, h))?;
+        let nh4 = grouped_rms_norm_1plus(pre_mixer_hyper, &mtp.pre_fc_norm_hidden, hc, h, mtp.eps)?
+            .reshape((k_len * hc, h))?
+            .matmul(&mtp.fc_hidden.t()?)?
+            .reshape((1, k_len, hc, h))?;
+        let mut mtp_hyper = nh4.broadcast_add(&ne)?.reshape((1, k_len, hc * h))?;
+
+        let (attn_in, attn_inj) = mtp.attn_hc.forward(&mtp_hyper)?;
+        let (attn_out, _) =
+            mtp.attn
+                .forward(&attn_in, &cos_t, &sin_t, &cos_f32, &sin_f32, sink, window, false)?;
+        mtp_hyper = mtp
+            .attn_hc
+            .combine(&mtp_hyper, &attn_out, attn_inj.as_ref().unwrap())?;
+
+        let (mlp_in, mlp_inj) = mtp.mlp_hc.forward(&mtp_hyper)?;
+        let mlp_in_2d = mlp_in.reshape((k_len, h))?;
+        let router_logits = mlp_in_2d.matmul(&mtp.router_w.t()?)?.to_dtype(DType::F32)?;
+        let router_probs = candle_nn::ops::softmax_last_dim(&router_logits)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let num_exp = self.cfg.num_experts;
+        let mut assignments = Vec::with_capacity(k_len);
+        for t in 0..k_len {
+            let probs_t = &router_probs[t * num_exp..(t + 1) * num_exp];
+            assignments.push(route_experts_with_mass_cutoff(
+                probs_t,
+                top_k,
+                norm_topk,
+                mass_cutoff,
+            ));
+        }
+        let shared_out = mtp.shared_expert.forward(&mlp_in_2d)?;
+        let mtp_exp_layer = mtp.mtp_expert_layer_idx;
+        let routed_out =
+            self.expert_store
+                .forward_routed_experts_hybrid(mtp_exp_layer, &mlp_in_2d, &assignments)?;
+        let mlp_out = (routed_out + shared_out)?.reshape((1, k_len, h))?;
+        let mtp = self.mtp_head.as_mut().unwrap();
+        mtp_hyper = mtp
+            .mlp_hc
+            .combine(&mtp_hyper, &mlp_out, mlp_inj.as_ref().unwrap())?;
+        let (mixed, _) = mtp.hc_mixer.forward(&mtp_hyper)?;
+        mtp.mtp_pos += k_len;
+
+        let all_f32 = mixed.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        Ok(all_f32[(k_len - 1) * h..k_len * h].to_vec())
+    }
+
+    /// Executes one decode step with optional **100% Lossless Native `MTP` Speculative Self-Drafting**!
+    /// Returns `(bonus_accepted_tokens, next_step_logits)`.
+    pub fn step_decode_auto(&mut self, committed_tok: u32) -> Result<(Vec<u32>, Vec<f32>)> {
+        if !self.limits.enable_mtp_speculative
+            || self.mtp_head.is_none()
+            || self.last_pre_mixer_hyper.is_none()
+        {
+            let (_, logits) = self.forward_tokens(&[committed_tok])?;
+            return Ok((Vec::new(), logits));
+        }
+
+        let t_step = Instant::now();
+        let cur_hyper = self.last_pre_mixer_hyper.take().unwrap();
+        let mtp_h = if let Some((prev_h, prev_tok)) = self.pending_mtp_catchup.take() {
+            let cat_h = Tensor::cat(&[&prev_h, &cur_hyper], 1)?;
+            self.run_mtp_forward(&cat_h, &[prev_tok, committed_tok])?
+        } else {
+            self.run_mtp_forward(&cur_hyper, &[committed_tok])?
+        };
+        let draft_logits = self.project_logits_with_ttt(&mtp_h)?;
+        let draft_g2 = sample_top_p(&draft_logits, 0.0, 1.0);
+        self.mtp_drafted_steps += 1;
+
+        let (_, logits_pos1, extra) = self.forward_core(&[committed_tok, draft_g2], true)?;
+        let (logits_pos0, hyper0, hyper1) = extra.unwrap();
+
+        let verified_g2 = if self.limits.temperature <= 1e-4 {
+            sample_top_p(&logits_pos0, 0.0, 1.0)
+        } else {
+            self.sample_next_token(&logits_pos0)
+        };
+        let is_eos = self.cfg.eos_token_id.contains(verified_g2)
+            || verified_g2 == 248044
+            || verified_g2 == 248046;
+
+        if verified_g2 == draft_g2 && !is_eos {
+            self.mtp_accepted_tokens += 1;
+            self.total_tokens_generated += 2;
+            self.total_decode_ms += t_step.elapsed().as_secs_f64() * 1000.0;
+            self.last_pre_mixer_hyper = Some(hyper1);
+            self.pending_mtp_catchup = Some((hyper0, verified_g2));
+            Ok((vec![verified_g2], logits_pos1))
+        } else {
+            self.rollback_second_token()?;
+            self.total_tokens_generated += 1;
+            self.total_decode_ms += t_step.elapsed().as_secs_f64() * 1000.0;
+            self.last_pre_mixer_hyper = Some(hyper0);
+            self.pending_mtp_catchup = None;
+            Ok((Vec::new(), logits_pos0))
+        }
     }
 
     pub fn sample_next_token(&self, logits: &[f32]) -> u32 {
@@ -1275,6 +1832,18 @@ impl Qwen4HyperStreamModel {
                 "rank": self.fast_adapter.rank,
                 "active_vocab_entries": self.fast_adapter.active_vocab_count(),
                 "snapshots": self.fast_adapter.snapshots.len(),
+            },
+            "mtp_speculative": {
+                "available": self.mtp_head.is_some(),
+                "enabled": self.limits.enable_mtp_speculative,
+                "router_mass_cutoff": self.limits.router_mass_cutoff,
+                "drafted_steps": self.mtp_drafted_steps,
+                "accepted_tokens": self.mtp_accepted_tokens,
+                "acceptance_rate_pct": if self.mtp_drafted_steps > 0 {
+                    (self.mtp_accepted_tokens as f64) * 100.0 / (self.mtp_drafted_steps as f64)
+                } else {
+                    0.0
+                },
             },
         })
     }

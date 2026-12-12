@@ -125,6 +125,30 @@ struct Cli {
     #[arg(long, default_value_t = 32)]
     ttt_rank: usize,
 
+    /// Enable native 1,565-tensor `Qwen4-35B-A3B` `MTP` lossless speculative self-drafting
+    #[arg(long, default_value_t = false)]
+    enable_mtp: bool,
+
+    /// Cumulative MoE router probability mass cutoff in (0.0, 1.0] (1.0 = exact Top-8; e.g. 0.90 prunes tiny cold tail stragglers)
+    #[arg(long, default_value_t = 1.0)]
+    router_mass_cutoff: f32,
+
+    /// Path to 156Q Quantum Coalition Tier-0 VRAM pre-warming JSON profile (`qwen4_quantum_coalition_vram_profile.json`)
+    #[arg(long)]
+    quantum_coalition_profile: Option<PathBuf>,
+
+    /// Path to 156Q `Quantum-TTT v2.0` Rank-64 Information-Density Adapter JSON (`qwen4_quantum_ttt_v2_adapter.json`)
+    #[arg(long)]
+    quantum_adapter: Option<PathBuf>,
+
+    /// Optional comma-separated prompt token IDs for `--benchmark-steps` (defaults to 1..=8)
+    #[arg(long)]
+    benchmark_prompt_tokens: Option<String>,
+
+    /// Use deterministic greedy (`temperature = 0.0`) decoding during `--benchmark-steps`
+    #[arg(long, default_value_t = false)]
+    benchmark_greedy: bool,
+
     /// Inspect exact 3-tier memory & bandwidth budget for Qwen4-35B-A3B (or a given --model-dir) and exit
     #[arg(long, default_value_t = false)]
     inspect_budget: bool,
@@ -174,6 +198,26 @@ impl EngineBackend {
             Self::Qwen4(m) => m.forward_tokens(ids),
             Self::Gguf(m) => m.forward_tokens(ids),
         }
+    }
+
+    fn step_decode_auto(&mut self, committed_tok: u32) -> Result<(Vec<u32>, Vec<f32>)> {
+        match self {
+            Self::Qwen4(m) => m.step_decode_auto(committed_tok),
+            Self::Gguf(m) => {
+                let (_, l) = m.forward_tokens(&[committed_tok])?;
+                Ok((Vec::new(), l))
+            }
+        }
+    }
+
+    fn load_quantum_adapter_file(&mut self, path: &std::path::Path) -> Result<usize> {
+        let loaded = crate::online_ttt::FastWeightAdapter::load_from_json_file(path)?;
+        let active = loaded.active_vocab_count();
+        match self {
+            Self::Qwen4(m) => m.fast_adapter = loaded,
+            Self::Gguf(m) => m.fast_adapter = loaded,
+        }
+        Ok(active)
     }
 
     fn sample_next_token(&self, logits: &[f32]) -> u32 {
@@ -277,6 +321,18 @@ struct SnapshotReq {
 #[derive(Deserialize)]
 struct RollbackReq {
     id: String,
+}
+
+#[derive(Deserialize)]
+struct LoadQuantumAdapterReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct QuantumCoalitionProfileJson {
+    layer_experts: Vec<Vec<usize>>,
+    #[serde(default)]
+    mtp_prewarm_experts: Vec<usize>,
 }
 
 #[derive(Serialize)]
@@ -490,6 +546,17 @@ async fn ttt_rollback_handler(
     Json(json!({ "ok": ok, "snapshot_id": req.id }))
 }
 
+async fn ttt_load_quantum_adapter_handler(
+    State(st): State<Arc<SharedState>>,
+    Json(req): Json<LoadQuantumAdapterReq>,
+) -> Json<Value> {
+    let mut eng = st.engine.lock().await;
+    match eng.load_quantum_adapter_file(std::path::Path::new(&req.path)) {
+        Ok(active) => Json(json!({ "ok": true, "active_vocab_entries": active, "path": req.path })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
 async fn chat_completions_handler(
     State(st): State<Arc<SharedState>>,
     Json(req): Json<ChatCompletionRequest>,
@@ -549,12 +616,24 @@ async fn chat_completions_handler(
             let mut emitted_len: usize = 0;
             let mut in_tool_call = false;
 
-            for _ in 0..max_new {
+            while gen_ids.len() < max_new {
                 let next_tok = eng.sample_next_token(&cur_logits);
                 if eng.is_eos(next_tok) {
                     break;
                 }
                 gen_ids.push(next_tok);
+                let (bonus_toks, next_logits) = match eng.step_decode_auto(next_tok) {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                for b_tok in bonus_toks {
+                    if gen_ids.len() >= max_new || eng.is_eos(b_tok) {
+                        break;
+                    }
+                    gen_ids.push(b_tok);
+                }
+                cur_logits = next_logits;
+
                 let full_text = tok_clone.decode(&gen_ids, !is_qwen4).unwrap_or_default();
                 let clean_full = full_text
                     .replace("<|im_end|>", "")
@@ -562,7 +641,6 @@ async fn chat_completions_handler(
                 if has_tools && clean_full.contains("<tool_call>") {
                     in_tool_call = true;
                 }
-                // Hold back trailing U+FFFD replacement chars from multi-byte UTF-8 BPE splits
                 let safe_end = clean_full.trim_end_matches('\u{FFFD}').len();
                 let delta = if !in_tool_call
                     && safe_end > emitted_len
@@ -576,7 +654,6 @@ async fn chat_completions_handler(
                 };
                 prev_text = clean_full;
 
-                // Stream visible text tokens live; suppress raw XML `<tool_call>` markup from content delta
                 if !delta.is_empty() {
                     let chunk = json!({
                         "id": id,
@@ -598,10 +675,6 @@ async fn chat_completions_handler(
                 }
                 if stop_seqs.iter().any(|s| !s.is_empty() && prev_text.ends_with(s)) {
                     break;
-                }
-                match eng.forward_tokens(&[next_tok]) {
-                    Ok((_, l)) => cur_logits = l,
-                    Err(_) => break,
                 }
             }
             let parsed = parse_assistant_output(&prev_text, has_tools);
@@ -668,13 +741,12 @@ async fn chat_completions_handler(
     let mut gen_ids: Vec<u32> = Vec::new();
     let mut gen_text = String::new();
 
-    for _ in 0..max_new {
+    while gen_ids.len() < max_new {
         let next_tok = eng.sample_next_token(&cur_logits);
         if eng.is_eos(next_tok) {
             break;
         }
         gen_ids.push(next_tok);
-        // Preserve special control tokens (<tool_call>, </tool_call>, <think>, </think>) for Qwen4!
         gen_text = tok.decode(&gen_ids, !st.is_qwen4).unwrap_or_default();
         if gen_text.contains("<|im_end|>") {
             gen_text = gen_text.replace("<|im_end|>", "");
@@ -693,8 +765,21 @@ async fn chat_completions_handler(
             }
             break;
         }
-        match eng.forward_tokens(&[next_tok]) {
-            Ok((_, l)) => cur_logits = l,
+        match eng.step_decode_auto(next_tok) {
+            Ok((bonus_toks, l)) => {
+                for b_tok in bonus_toks {
+                    if gen_ids.len() >= max_new || eng.is_eos(b_tok) {
+                        break;
+                    }
+                    gen_ids.push(b_tok);
+                }
+                gen_text = tok.decode(&gen_ids, !st.is_qwen4).unwrap_or_default();
+                if gen_text.contains("<|im_end|>") {
+                    gen_text = gen_text.replace("<|im_end|>", "");
+                    break;
+                }
+                cur_logits = l;
+            }
             Err(e) => {
                 return Json(json!({ "error": format!("decode error: {}", e) })).into_response();
             }
@@ -823,6 +908,36 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Configure Quantum Coalition Tier-0 VRAM Pre-Warming, Quantum-TTT v2.0 Adapter, Router Mass Cutoff & MTP Speculative!
+    engine.limits_mut().enable_mtp_speculative = cli.enable_mtp;
+    engine.limits_mut().router_mass_cutoff = cli.router_mass_cutoff.clamp(0.2, 1.0);
+
+    if let Some(prof_path) = &cli.quantum_coalition_profile {
+        if let EngineBackend::Qwen4(m) = &engine {
+            let t_pw = Instant::now();
+            let raw = fs::read_to_string(prof_path)
+                .with_context(|| format!("failed reading quantum coalition profile '{}'", prof_path.display()))?;
+            let prof: QuantumCoalitionProfileJson = serde_json::from_str(&raw)?;
+            let warmed = m
+                .expert_store
+                .prewarm_quantum_coalition(&prof.layer_experts, &prof.mtp_prewarm_experts)?;
+            println!(
+                "[qwen4-hyperstream] Pre-warmed {} Quantum Coalition experts into Tier-0 GPU VRAM in {:.2}s",
+                warmed,
+                t_pw.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    if let Some(ad_path) = &cli.quantum_adapter {
+        let active = engine.load_quantum_adapter_file(ad_path)?;
+        println!(
+            "[qwen4-hyperstream] Loaded Quantum-TTT v2.0 Information-Density Adapter '{}' ({} active vocab entries)",
+            ad_path.display(),
+            active
+        );
+    }
+
     // Mode 1: Exact Numerical Parity Verification dump
     if let Some(toks_str) = &cli.parity_tokens {
         let ids: Vec<u32> = toks_str
@@ -866,26 +981,51 @@ async fn main() -> Result<()> {
     // Mode 2: 3-Tier Parallel Stress Benchmark
     if let Some(steps) = cli.benchmark_steps {
         engine.reset();
-        let prompt = vec![1u32, 2, 3, 4, 5, 6, 7, 8];
+        if cli.benchmark_greedy {
+            engine.limits_mut().temperature = 0.0;
+            engine.limits_mut().top_p = 1.0;
+        }
+        let prompt: Vec<u32> = if let Some(pt_str) = &cli.benchmark_prompt_tokens {
+            pt_str
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<u32>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("invalid --benchmark-prompt-tokens")?
+        } else {
+            vec![1u32, 2, 3, 4, 5, 6, 7, 8]
+        };
         let t_prefill = Instant::now();
         let (_, mut logits) = engine.forward_tokens(&prompt)?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let t_dec = Instant::now();
-        let mut generated = Vec::with_capacity(steps);
-        for _ in 0..steps {
+        let mut generated = Vec::with_capacity(steps + 2);
+        let mut model_passes = 0usize;
+        while generated.len() < steps {
             let tok = engine.sample_next_token(&logits);
             generated.push(tok);
-            let (_, next_l) = engine.forward_tokens(&[tok])?;
+            if generated.len() >= steps {
+                break;
+            }
+            let (bonus, next_l) = engine.step_decode_auto(tok)?;
+            model_passes += 1;
+            for b in bonus {
+                if generated.len() < steps {
+                    generated.push(b);
+                }
+            }
             logits = next_l;
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let actual_gen = generated.len();
         let report = json!({
             "prefill_tokens": prompt.len(),
             "prefill_ms": prefill_ms,
-            "decode_steps": steps,
+            "decode_steps": actual_gen,
+            "model_forward_passes": model_passes,
             "decode_ms": decode_ms,
-            "decode_tok_s": (steps as f64) * 1000.0 / decode_ms.max(1e-6),
+            "decode_tok_s": (actual_gen as f64) * 1000.0 / decode_ms.max(1e-6),
             "generated_ids": generated,
             "telemetry": engine.telemetry(&device_label),
         });
@@ -917,6 +1057,7 @@ async fn main() -> Result<()> {
         .route("/v1/ttt/rewrite", post(ttt_rewrite_handler))
         .route("/v1/ttt/snapshot", post(ttt_snapshot_handler))
         .route("/v1/ttt/rollback", post(ttt_rollback_handler))
+        .route("/v1/ttt/load_quantum_adapter", post(ttt_load_quantum_adapter_handler))
         .layer(
             CorsLayer::new()
                 .allow_origin(tower_http::cors::Any)

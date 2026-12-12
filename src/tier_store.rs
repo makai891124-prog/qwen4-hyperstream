@@ -181,19 +181,31 @@ impl TieredExpertStore {
         dispatch_mode: DispatchMode,
         preload_ram: bool,
     ) -> Result<Self> {
-        let total = cfg.num_hidden_layers * cfg.num_experts;
+        let has_mtp_experts = store.contains("mtp.layers.0.mlp.experts.0.gate_proj.weight")
+            || store.resolve_key("mtp.layers.0.mlp.experts.gate_up_proj").is_some();
+        let total_layers = cfg.num_hidden_layers + if has_mtp_experts { 1 } else { 0 };
+        let total = total_layers * cfg.num_experts;
         let h = cfg.hidden_size;
         let inter = cfg.moe_intermediate_size;
         let block_r = fp8_block[0].max(1);
         let block_c = fp8_block[1].max(1);
 
-        // Pre-resolve all expert spans & compact F32 block scales in parallel across layers!
-        let per_layer: Result<Vec<Vec<(ResolvedExpert, u64)>>> = (0..cfg.num_hidden_layers)
+        // Pre-resolve all expert spans (including optional MTP Layer-0 experts at `l == cfg.num_hidden_layers`)!
+        let per_layer: Result<Vec<Vec<(ResolvedExpert, u64)>>> = (0..total_layers)
             .into_par_iter()
             .map(|l| {
                 let mut layer_vec = Vec::with_capacity(cfg.num_experts);
-                let fused_gu = store.resolve_key(&format!("layers.{}.mlp.experts.gate_up_proj", l));
-                let fused_dn = store.resolve_key(&format!("layers.{}.mlp.experts.down_proj", l));
+                let (fused_gu, fused_dn) = if l < cfg.num_hidden_layers {
+                    (
+                        store.resolve_key(&format!("layers.{}.mlp.experts.gate_up_proj", l)),
+                        store.resolve_key(&format!("layers.{}.mlp.experts.down_proj", l)),
+                    )
+                } else {
+                    (
+                        store.resolve_key("mtp.layers.0.mlp.experts.gate_up_proj"),
+                        store.resolve_key("mtp.layers.0.mlp.experts.down_proj"),
+                    )
+                };
                 if let (Some(gu_k), Some(dn_k)) = (fused_gu, fused_dn) {
                     let m_gu = store.meta(&gu_k)?;
                     let m_dn = store.meta(&dn_k)?;
@@ -223,8 +235,12 @@ impl TieredExpertStore {
                     return Ok(layer_vec);
                 }
 
-                let Some(k0) = store.resolve_key(&format!("layers.{}.mlp.experts.0.gate_proj.weight", l))
-                else {
+                let k0_opt = if l < cfg.num_hidden_layers {
+                    store.resolve_key(&format!("layers.{}.mlp.experts.0.gate_proj.weight", l))
+                } else {
+                    store.resolve_key("mtp.layers.0.mlp.experts.0.gate_proj.weight")
+                };
+                let Some(k0) = k0_opt else {
                     bail!("could not detect MoE expert tensor layout for layer {}", l);
                 };
                 let prefix = k0.strip_suffix(".0.gate_proj.weight").unwrap();
@@ -299,7 +315,7 @@ impl TieredExpertStore {
             store,
             resolved,
             pre_resolved_scale_bytes: scale_bytes,
-            num_layers: cfg.num_hidden_layers,
+            num_layers: total_layers,
             num_experts: cfg.num_experts,
             hidden_size: h,
             inter_size: inter,
@@ -335,6 +351,76 @@ impl TieredExpertStore {
     #[inline]
     fn flat_idx(&self, layer_idx: usize, expert_idx: usize) -> usize {
         layer_idx * self.num_experts + expert_idx
+    }
+
+    /// Pre-warm Tier 0 GPU VRAM with the 156Q Quantum Coalition non-collinear expert set,
+    /// eliminating cold-start synchronous BF16 promotions during user generation!
+    pub fn prewarm_quantum_coalition(
+        &self,
+        layer_experts: &[Vec<usize>],
+        mtp_experts: &[usize],
+    ) -> Result<usize> {
+        if self.dispatch_mode == DispatchMode::CpuOffloadOnly || self.vram_budget_bytes == 0 {
+            return Ok(0);
+        }
+        let elem_bytes = if self.gpu_dtype == DType::F32 { 4 } else { 2 };
+        let per_exp_bytes = (3 * self.hidden_size * self.inter_size * elem_bytes) as u64;
+        if per_exp_bytes == 0 || per_exp_bytes > self.vram_budget_bytes {
+            return Ok(0);
+        }
+        let max_slots = (self.vram_budget_bytes / per_exp_bytes) as usize;
+
+        // Interleave across layers (round-robin rank 0, rank 1, ...) so every layer gets equal Tier-0 coverage!
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(max_slots);
+        let max_per_l = layer_experts.iter().map(|v| v.len()).max().unwrap_or(0);
+        for rank in 0..max_per_l {
+            for (l, exps) in layer_experts.iter().enumerate() {
+                if l < self.num_layers && rank < exps.len() && exps[rank] < self.num_experts {
+                    pairs.push((l, exps[rank]));
+                    if pairs.len() >= max_slots {
+                        break;
+                    }
+                }
+            }
+            if pairs.len() >= max_slots {
+                break;
+            }
+        }
+        let mtp_l = layer_experts.len();
+        if mtp_l < self.num_layers {
+            for &e in mtp_experts {
+                if pairs.len() >= max_slots {
+                    break;
+                }
+                if e < self.num_experts {
+                    pairs.push((mtp_l, e));
+                }
+            }
+        }
+
+        let mut cache = self.vram_cache.write().unwrap();
+        let mut used = self.vram_used.load(Ordering::Relaxed);
+        let mut inserted = 0usize;
+        for (l, e) in pairs {
+            if cache.contains_key(&(l, e)) || used + per_exp_bytes > self.vram_budget_bytes {
+                continue;
+            }
+            let flat = self.flat_idx(l, e);
+            let gpu_exp = self.materialize_gpu_expert(flat)?;
+            used += gpu_exp.vram_bytes as u64;
+            self.freq_table[flat].store(64, Ordering::Relaxed);
+            cache.insert(
+                (l, e),
+                VramCacheEntry {
+                    expert: Arc::new(gpu_exp),
+                    hits: 64,
+                    last_step: 0,
+                },
+            );
+            inserted += 1;
+        }
+        self.vram_used.store(used, Ordering::Relaxed);
+        Ok(inserted)
     }
 
     pub fn warmup_tier1_ram(&self) -> Result<()> {
@@ -795,7 +881,6 @@ impl TieredExpertStore {
         &self,
         layer_idx: usize,
         x_dev: &Tensor,
-        x_cpu: &[f32],
         assignments: &[Vec<(usize, f32)>],
     ) -> Result<Tensor> {
         let seq_len = assignments.len();
@@ -828,6 +913,14 @@ impl TieredExpertStore {
                 }
             }
         }
+
+        // Lazy host mirror: ZERO GPU->CPU PCIe DMA stall whenever all routed experts hit Tier-0 VRAM!
+        let x_cpu_vec: Vec<f32> = if cpu_jobs.is_empty() {
+            Vec::new()
+        } else {
+            x_dev.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?
+        };
+        let x_cpu = x_cpu_vec.as_slice();
 
         let t_wall0 = Instant::now();
         let ((gpu_res, gpu_elapsed_us), (cpu_res, cpu_elapsed_us)) = rayon::join(

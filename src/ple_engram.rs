@@ -246,6 +246,13 @@ pub struct PleLayer {
     pub conv_history_len: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct PleCheckpoint {
+    pub prev_token_ctx: Vec<i64>,
+    pub conv_state: Vec<f32>,
+    pub conv_history_len: usize,
+}
+
 impl PleLayer {
     pub fn load(
         cfg: &Qwen4TextConfig,
@@ -346,6 +353,20 @@ impl PleLayer {
         self.prev_token_ctx.fill(self.eos_token_id);
         self.conv_state.fill(0.0);
         self.conv_history_len = 0;
+    }
+
+    pub fn save_checkpoint(&self) -> PleCheckpoint {
+        PleCheckpoint {
+            prev_token_ctx: self.prev_token_ctx.clone(),
+            conv_state: self.conv_state.clone(),
+            conv_history_len: self.conv_history_len,
+        }
+    }
+
+    pub fn restore_checkpoint(&mut self, ck: &PleCheckpoint) {
+        self.prev_token_ctx.copy_from_slice(&ck.prev_token_ctx);
+        self.conv_state.copy_from_slice(&ck.conv_state);
+        self.conv_history_len = ck.conv_history_len;
     }
 
     /// Exact port of `Qwen4MoeTextNGramEmbedding._shift_right_ignore_eos` + hash + NVMe lookup.

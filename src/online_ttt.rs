@@ -6,8 +6,11 @@
 //!   verified facts recall strongly on matching contexts while guaranteeing **strictly zero
 //!   catastrophic forgetting / zero fluency degradation** on unrelated prompts!
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 const DEFAULT_COS_THRESHOLD: f32 = 0.72;
 
@@ -56,7 +59,44 @@ fn l2_normalize(v: &[f32]) -> Vec<f32> {
 
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && a.len() == b.len() {
+            // SAFETY: AVX2 + FMA verified at runtime and slice lengths are equal.
+            return unsafe { dot_avx2_fma(a, b) };
+        }
+    }
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(bp.add(i + 8)), acc1);
+        i += 16;
+    }
+    let s256 = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps(s256, 1);
+    let lo = _mm256_castps256_ps128(s256);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let shuf2 = _mm_movehl_ps(s2, s2);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(s2, shuf2));
+    while i < n {
+        sum += *ap.add(i) * *bp.add(i);
+        i += 1;
+    }
+    sum
 }
 
 impl FastWeightAdapter {
@@ -297,6 +337,29 @@ impl FastWeightAdapter {
         } else {
             false
         }
+    }
+
+    /// Load a Quantum-Natural-Gradient (`Quantum-TTT v2.0`) Rank-r Information-Density Adapter from JSON.
+    pub fn load_from_json_file(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed reading quantum TTT adapter '{}'", path.display()))?;
+        let adapter: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("failed parsing quantum TTT adapter '{}'", path.display()))?;
+        anyhow::ensure!(
+            adapter.a.len() == adapter.rank * adapter.hidden_dim,
+            "adapter matrix A length {} != rank {} * hidden_dim {}",
+            adapter.a.len(),
+            adapter.rank,
+            adapter.hidden_dim
+        );
+        Ok(adapter)
+    }
+
+    #[allow(dead_code)]
+    pub fn save_to_json_file(&self, path: &Path) -> Result<()> {
+        let serialized = serde_json::to_string_pretty(self)?;
+        fs::write(path, serialized)?;
+        Ok(())
     }
 }
 
