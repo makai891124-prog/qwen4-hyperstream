@@ -300,6 +300,8 @@ struct ChatCompletionRequest {
     stop: Option<Vec<String>>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    keep_session: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -589,6 +591,7 @@ async fn chat_completions_handler(
     let stop_seqs = req.stop.unwrap_or_default();
     let req_model = req.model.unwrap_or_else(|| "qwen4-hyperstream".to_string());
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let keep_session = req.keep_session.unwrap_or(false);
 
     if stream_mode {
         let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
@@ -597,7 +600,9 @@ async fn chat_completions_handler(
         let is_qwen4 = st.is_qwen4;
         tokio::task::spawn_blocking(move || {
             let mut eng = st_clone.engine.blocking_lock();
-            eng.reset();
+            if !keep_session {
+                eng.reset();
+            }
             eng.limits_mut().temperature = temp;
             eng.limits_mut().top_p = top_p;
 
@@ -730,7 +735,9 @@ async fn chat_completions_handler(
     // Non-streaming OpenAI Chat Completion (supports full native `tool_calls`!)
     let t0 = Instant::now();
     let mut eng = st.engine.lock().await;
-    eng.reset();
+    if !keep_session {
+        eng.reset();
+    }
     eng.limits_mut().temperature = temp;
     eng.limits_mut().top_p = top_p;
 

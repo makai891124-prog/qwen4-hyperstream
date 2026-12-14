@@ -95,6 +95,8 @@ impl Quat {
 pub struct QuaternionEvictionMemory {
     pub channels: usize,
     pub hidden_dim: usize,
+    #[serde(default)]
+    pub enabled: bool,
     pub state: Vec<Quat>,
     pub proj_scale: f32,
     pub readout_w: Vec<f32>,
@@ -107,12 +109,31 @@ impl QuaternionEvictionMemory {
         Self {
             channels,
             hidden_dim,
+            enabled: false,
             state: vec![Quat::one(); channels],
             proj_scale: 0.10,
-            readout_w: vec![0.0; channels * 10 * hidden_dim],
+            readout_w: Vec::new(),
             evicted_tokens_absorbed: 0,
             max_norm_defect_post_snap: 0.0,
         }
+    }
+
+    /// Deterministically initializes norm-scaled Rademacher readout projections and enables readout.
+    #[allow(dead_code)]
+    pub fn enable_with_orthogonal_projection(&mut self, scale: f32) {
+        let feat_dim = self.channels * 10;
+        let norm_factor = scale / ((feat_dim.max(1) as f32).sqrt() * (self.hidden_dim.max(1) as f32).sqrt());
+        let mut w = vec![0.0f32; feat_dim * self.hidden_dim];
+        for f_idx in 0..feat_dim {
+            for j in 0..self.hidden_dim {
+                let h = ((f_idx as u64).wrapping_mul(0x9E3779B97F4A7C15))
+                    ^ ((j as u64).wrapping_mul(0xBF58476D1CE4E5B9));
+                let sgn = if (h.count_ones() & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                w[f_idx * self.hidden_dim + j] = sgn * norm_factor;
+            }
+        }
+        self.readout_w = w;
+        self.enabled = true;
     }
 
     pub fn reset(&mut self) {
@@ -159,7 +180,7 @@ impl QuaternionEvictionMemory {
 
     pub fn readout_delta(&self) -> Vec<f32> {
         let mut out = vec![0.0f32; self.hidden_dim];
-        if self.evicted_tokens_absorbed == 0 {
+        if !self.enabled || self.evicted_tokens_absorbed == 0 || self.readout_w.len() < self.channels * 10 * self.hidden_dim {
             return out;
         }
         let feat_dim = self.channels * 10;
@@ -182,6 +203,8 @@ impl QuaternionEvictionMemory {
     pub fn status_summary(&self) -> serde_json::Value {
         serde_json::json!({
             "channels": self.channels,
+            "enabled": self.enabled,
+            "readout_initialized": !self.readout_w.is_empty(),
             "evicted_tokens_absorbed": self.evicted_tokens_absorbed,
             "max_norm_defect_post_snap": self.max_norm_defect_post_snap,
         })

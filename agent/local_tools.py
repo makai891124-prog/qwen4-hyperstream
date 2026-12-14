@@ -185,26 +185,36 @@ def tool_workspace_explore(
 
 
 def tool_python_cuda_eval(code: str, timeout_secs: int = 30) -> Dict[str, Any]:
-    """Execute Python code with access to local PyTorch CUDA 12.1 and user's local repos."""
-    env = os.environ.copy()
+    """Execute Python code in an isolated (-I -B) temporary directory when explicitly enabled."""
+    if os.environ.get("QWEN4_ALLOW_LOCAL_EXEC", "0") != "1":
+        return {
+            "exit_code": 126,
+            "error": "EXEC_DISABLED_BY_SANDBOX_POLICY: Set QWEN4_ALLOW_LOCAL_EXEC=1 inside an isolated sandbox runner.",
+        }
+    ws_root = Path(__file__).resolve().parents[2]
     extra_paths = [
-        r"d:\manhua\DAS-AGI",
-        r"d:\manhua\quat-qft-sim",
-        r"d:\manhua\H2Q-Transformer",
-        r"d:\manhua\hyperssm_massive_qsim",
-        r"d:\H2Q-MicroStream",
+        str(ws_root / name)
+        for name in ("DAS-AGI", "quat-qft-sim", "H2Q-Transformer", "hyperssm_massive_qsim")
+        if (ws_root / name).is_dir()
     ]
-    env["PYTHONPATH"] = os.pathsep.join(extra_paths + [env.get("PYTHONPATH", "")])
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "PYTHONPATH": os.pathsep.join(extra_paths),
+    }
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True,
-            text=True,
-            timeout=timeout_secs,
-            env=env,
-            cwd=r"d:\manhua\qwen4-hyperstream",
-        )
+        with tempfile.TemporaryDirectory(prefix="qwen4_eval_") as tmp_cwd:
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=min(max(timeout_secs, 1), 60),
+                env=env,
+                cwd=tmp_cwd,
+            )
         return {
             "exit_code": proc.returncode,
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
