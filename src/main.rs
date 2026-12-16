@@ -11,6 +11,7 @@
 //!   `/v1/telemetry`, `/v1/ttt/*`, and Embedded Local Control UI
 
 mod config;
+mod decode;
 mod fp8;
 mod gguf_compat;
 mod online_ttt;
@@ -22,6 +23,7 @@ mod tier_store;
 mod tool_parser;
 
 use anyhow::{bail, Context, Result};
+use decode::{generate, Decoder, Mode, Step};
 use axum::extract::State;
 use axum::http::Method;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -125,9 +127,14 @@ struct Cli {
     #[arg(long, default_value_t = 32)]
     ttt_rank: usize,
 
-    /// Enable native 1,565-tensor `Qwen4-35B-A3B` `MTP` lossless speculative self-drafting
+    /// Experimental paired MTP for sampling. Preserves a given target draw only.
+    /// Model logits may differ from serial decoding. Greedy stays serial by default.
     #[arg(long, default_value_t = false)]
     enable_mtp: bool,
+
+    /// Also pair greedy tokens despite observed full-model trace differences.
+    #[arg(long, requires = "enable_mtp", default_value_t = false)]
+    experimental_greedy_mtp: bool,
 
     /// Cumulative MoE router probability mass cutoff in (0.0, 1.0] (1.0 = exact Top-8; e.g. 0.90 prunes tiny cold tail stragglers)
     #[arg(long, default_value_t = 1.0)]
@@ -200,16 +207,6 @@ impl EngineBackend {
         }
     }
 
-    fn step_decode_auto(&mut self, committed_tok: u32) -> Result<(Vec<u32>, Vec<f32>)> {
-        match self {
-            Self::Qwen4(m) => m.step_decode_auto(committed_tok),
-            Self::Gguf(m) => {
-                let (_, l) = m.forward_tokens(&[committed_tok])?;
-                Ok((Vec::new(), l))
-            }
-        }
-    }
-
     fn load_quantum_adapter_file(&mut self, path: &std::path::Path) -> Result<usize> {
         let loaded = crate::online_ttt::FastWeightAdapter::load_from_json_file(path)?;
         let active = loaded.active_vocab_count();
@@ -218,20 +215,6 @@ impl EngineBackend {
             Self::Gguf(m) => m.fast_adapter = loaded,
         }
         Ok(active)
-    }
-
-    fn sample_next_token(&self, logits: &[f32]) -> u32 {
-        match self {
-            Self::Qwen4(m) => m.sample_next_token(logits),
-            Self::Gguf(m) => m.sample_next_token(logits),
-        }
-    }
-
-    fn is_eos(&self, tok: u32) -> bool {
-        match self {
-            Self::Qwen4(m) => m.cfg.eos_token_id.contains(tok) || tok == 248044 || tok == 248046,
-            Self::Gguf(_) => tok == 151645 || tok == 151643,
-        }
     }
 
     fn rewrite_ttt(
@@ -270,6 +253,34 @@ impl EngineBackend {
             obj.insert("cpu_rayon_threads".into(), json!(rayon::current_num_threads()));
         }
         v
+    }
+}
+
+impl Decoder for EngineBackend {
+    type Error = anyhow::Error;
+
+    fn step_decode_auto(&mut self, committed_tok: u32, allow_bonus: bool) -> Result<Step> {
+        match self {
+            Self::Qwen4(m) => m.step_decode_auto(committed_tok, allow_bonus),
+            Self::Gguf(m) => {
+                let (_, l) = m.forward_tokens(&[committed_tok])?;
+                Ok(Step::Serial(l))
+            }
+        }
+    }
+
+    fn sample_next_token(&self, logits: &[f32]) -> u32 {
+        match self {
+            Self::Qwen4(m) => m.sample_next_token(logits),
+            Self::Gguf(m) => m.sample_next_token(logits),
+        }
+    }
+
+    fn is_eos(&self, tok: u32) -> bool {
+        match self {
+            Self::Qwen4(m) => m.is_eos(tok),
+            Self::Gguf(_) => tok == 151645 || tok == 151643,
+        }
     }
 }
 
@@ -592,6 +603,9 @@ async fn chat_completions_handler(
     let req_model = req.model.unwrap_or_else(|| "qwen4-hyperstream".to_string());
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
     let keep_session = req.keep_session.unwrap_or(false);
+    let mode = Mode::Chat {
+        check_each_token: has_tools || stop_seqs.iter().any(|s| !s.is_empty()),
+    };
 
     if stream_mode {
         let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
@@ -609,78 +623,52 @@ async fn chat_completions_handler(
             let created = Utc::now().timestamp();
             let id = format!("chatcmpl-q4-{}", created);
 
-            let mut cur_logits = match eng.forward_tokens(&prompt_ids) {
+            let cur_logits = match eng.forward_tokens(&prompt_ids) {
                 Ok((_, l)) => l,
                 Err(e) => {
+                    eng.reset();
                     let _ = tx.send(Ok(Event::default().data(json!({"error": e.to_string()}).to_string())));
                     return;
                 }
             };
-            let mut gen_ids: Vec<u32> = Vec::new();
             let mut prev_text = String::new();
             let mut emitted_len: usize = 0;
-            let mut in_tool_call = false;
+            let mut emit = |visible: &str| {
+                if visible.len() <= emitted_len || !visible.is_char_boundary(emitted_len) {
+                    return true;
+                }
+                let chunk = json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req_model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": &visible[emitted_len..] },
+                        "finish_reason": null
+                    }]
+                });
+                emitted_len = visible.len();
+                tx.send(Ok(Event::default().data(chunk.to_string()))).is_ok()
+            };
 
-            while gen_ids.len() < max_new {
-                let next_tok = eng.sample_next_token(&cur_logits);
-                if eng.is_eos(next_tok) {
-                    break;
+            let result = generate(&mut *eng, cur_logits, max_new, mode, |gen_ids| {
+                prev_text = tok_clone.decode(gen_ids, !is_qwen4).unwrap_or_default();
+                let stop = decode::trim_stop(&mut prev_text, &stop_seqs);
+                let visible = decode::stream_prefix(&prev_text, &stop_seqs, has_tools, stop);
+                emit(visible) && !stop && !(has_tools && prev_text.contains("</tool_call>"))
+            });
+            let length_limited = match result {
+                Ok(out) => out.length_limited,
+                Err(e) => {
+                    // A failed forward may leave a partial KV update.
+                    eng.reset();
+                    let _ = tx.send(Ok(Event::default().data(json!({"error": e.to_string()}).to_string())));
+                    return;
                 }
-                gen_ids.push(next_tok);
-                let (bonus_toks, next_logits) = match eng.step_decode_auto(next_tok) {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-                for b_tok in bonus_toks {
-                    if gen_ids.len() >= max_new || eng.is_eos(b_tok) {
-                        break;
-                    }
-                    gen_ids.push(b_tok);
-                }
-                cur_logits = next_logits;
-
-                let full_text = tok_clone.decode(&gen_ids, !is_qwen4).unwrap_or_default();
-                let clean_full = full_text
-                    .replace("<|im_end|>", "")
-                    .replace("<|endoftext|>", "");
-                if has_tools && clean_full.contains("<tool_call>") {
-                    in_tool_call = true;
-                }
-                let safe_end = clean_full.trim_end_matches('\u{FFFD}').len();
-                let delta = if !in_tool_call
-                    && safe_end > emitted_len
-                    && clean_full.is_char_boundary(emitted_len)
-                {
-                    let slice = clean_full[emitted_len..safe_end].to_string();
-                    emitted_len = safe_end;
-                    slice
-                } else {
-                    String::new()
-                };
-                prev_text = clean_full;
-
-                if !delta.is_empty() {
-                    let chunk = json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": req_model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "content": delta },
-                            "finish_reason": null
-                        }]
-                    });
-                    if tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
-                        break;
-                    }
-                }
-                if has_tools && prev_text.contains("</tool_call>") {
-                    break;
-                }
-                if stop_seqs.iter().any(|s| !s.is_empty() && prev_text.ends_with(s)) {
-                    break;
-                }
+            };
+            if !emit(decode::stream_prefix(&prev_text, &stop_seqs, has_tools, true)) {
+                return;
             }
             let parsed = parse_assistant_output(&prev_text, has_tools);
             let finish_reason = if !parsed.tool_calls.is_empty() {
@@ -713,6 +701,8 @@ async fn chat_completions_handler(
                 });
                 let _ = tx.send(Ok(Event::default().data(tc_chunk.to_string())));
                 "tool_calls"
+            } else if length_limited {
+                "length"
             } else {
                 "stop"
             };
@@ -741,61 +731,32 @@ async fn chat_completions_handler(
     eng.limits_mut().temperature = temp;
     eng.limits_mut().top_p = top_p;
 
-    let mut cur_logits = match eng.forward_tokens(&prompt_ids) {
+    let cur_logits = match eng.forward_tokens(&prompt_ids) {
         Ok((_, l)) => l,
-        Err(e) => return Json(json!({ "error": format!("prefill error: {}", e) })).into_response(),
+        Err(e) => {
+            eng.reset();
+            return Json(json!({ "error": format!("prefill error: {}", e) })).into_response();
+        }
     };
-    let mut gen_ids: Vec<u32> = Vec::new();
     let mut gen_text = String::new();
-
-    while gen_ids.len() < max_new {
-        let next_tok = eng.sample_next_token(&cur_logits);
-        if eng.is_eos(next_tok) {
-            break;
+    let result = generate(&mut *eng, cur_logits, max_new, mode, |gen_ids| {
+        gen_text = tok.decode(gen_ids, !st.is_qwen4).unwrap_or_default();
+        !decode::trim_stop(&mut gen_text, &stop_seqs)
+            && !(has_tools && gen_text.contains("</tool_call>"))
+    });
+    let (gen_ids, length_limited) = match result {
+        Ok(out) => (out.ids, out.length_limited),
+        Err(e) => {
+            eng.reset();
+            return Json(json!({ "error": format!("decode error: {}", e) })).into_response();
         }
-        gen_ids.push(next_tok);
-        gen_text = tok.decode(&gen_ids, !st.is_qwen4).unwrap_or_default();
-        if gen_text.contains("<|im_end|>") {
-            gen_text = gen_text.replace("<|im_end|>", "");
-            break;
-        }
-        if has_tools && gen_text.contains("</tool_call>") {
-            break;
-        }
-        if stop_seqs.iter().any(|s| !s.is_empty() && gen_text.contains(s)) {
-            for s in &stop_seqs {
-                if !s.is_empty() {
-                    if let Some(pos) = gen_text.find(s) {
-                        gen_text.truncate(pos);
-                    }
-                }
-            }
-            break;
-        }
-        match eng.step_decode_auto(next_tok) {
-            Ok((bonus_toks, l)) => {
-                for b_tok in bonus_toks {
-                    if gen_ids.len() >= max_new || eng.is_eos(b_tok) {
-                        break;
-                    }
-                    gen_ids.push(b_tok);
-                }
-                gen_text = tok.decode(&gen_ids, !st.is_qwen4).unwrap_or_default();
-                if gen_text.contains("<|im_end|>") {
-                    gen_text = gen_text.replace("<|im_end|>", "");
-                    break;
-                }
-                cur_logits = l;
-            }
-            Err(e) => {
-                return Json(json!({ "error": format!("decode error: {}", e) })).into_response();
-            }
-        }
-    }
+    };
 
     let parsed = parse_assistant_output(&gen_text, has_tools);
     let finish_reason = if !parsed.tool_calls.is_empty() {
         "tool_calls"
+    } else if length_limited {
+        "length"
     } else {
         "stop"
     };
@@ -917,6 +878,15 @@ async fn main() -> Result<()> {
 
     // Configure Quantum Coalition Tier-0 VRAM Pre-Warming, Quantum-TTT v2.0 Adapter, Router Mass Cutoff & MTP Speculative!
     engine.limits_mut().enable_mtp_speculative = cli.enable_mtp;
+    engine.limits_mut().experimental_greedy_mtp = cli.experimental_greedy_mtp;
+    if cli.enable_mtp {
+        eprintln!("Warning: --enable-mtp preserves a given target draw only. Paired model logits may differ from serial decoding.");
+        if cli.experimental_greedy_mtp {
+            eprintln!("Warning: --experimental-greedy-mtp allows paired greedy decoding despite observed trace differences.");
+        } else {
+            eprintln!("Greedy decoding remains serial. Use --experimental-greedy-mtp only for explicit comparison.");
+        }
+    }
     engine.limits_mut().router_mass_cutoff = cli.router_mass_cutoff.clamp(0.2, 1.0);
 
     if let Some(prof_path) = &cli.quantum_coalition_profile {
@@ -1003,27 +973,13 @@ async fn main() -> Result<()> {
             vec![1u32, 2, 3, 4, 5, 6, 7, 8]
         };
         let t_prefill = Instant::now();
-        let (_, mut logits) = engine.forward_tokens(&prompt)?;
+        let (_, logits) = engine.forward_tokens(&prompt)?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let t_dec = Instant::now();
-        let mut generated = Vec::with_capacity(steps + 2);
-        let mut model_passes = 0usize;
-        while generated.len() < steps {
-            let tok = engine.sample_next_token(&logits);
-            generated.push(tok);
-            if generated.len() >= steps {
-                break;
-            }
-            let (bonus, next_l) = engine.step_decode_auto(tok)?;
-            model_passes += 1;
-            for b in bonus {
-                if generated.len() < steps {
-                    generated.push(b);
-                }
-            }
-            logits = next_l;
-        }
+        let out = generate(&mut engine, logits, steps, Mode::Benchmark, |_| true)?;
+        let generated = out.ids;
+        let model_passes = out.passes;
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         let actual_gen = generated.len();
         let report = json!({
@@ -1082,4 +1038,31 @@ async fn main() -> Result<()> {
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod mtp_cli_tests {
+    use super::*;
+
+    #[test]
+    fn greedy_needs_both_flags_and_sampling_is_opt_in() {
+        assert!(Cli::try_parse_from(["q4", "--experimental-greedy-mtp"]).is_err());
+        for (args, sampling, greedy) in [
+            (vec!["q4"], false, false),
+            (vec!["q4", "--enable-mtp"], true, false),
+            (vec!["q4", "--enable-mtp", "--experimental-greedy-mtp"], true, true),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let mut limits = RuntimeLimits {
+                enable_mtp_speculative: cli.enable_mtp,
+                experimental_greedy_mtp: cli.experimental_greedy_mtp,
+                ..RuntimeLimits::default()
+            };
+            assert_eq!(limits.paired_mtp_allowed(), sampling);
+            for t in [0.0, 1e-4] {
+                limits.temperature = t;
+                assert_eq!(limits.paired_mtp_allowed(), greedy);
+            }
+        }
+    }
 }

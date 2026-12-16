@@ -16,7 +16,7 @@ use half::bf16;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -659,7 +659,7 @@ impl TieredExpertStore {
         while used + need > self.vram_budget_bytes && !cache.is_empty() {
             let victim = cache
                 .iter()
-                .min_by_key(|(_, entry)| (entry.hits, entry.last_step))
+                .min_by_key(|(key, entry)| (entry.hits, entry.last_step, **key))
                 .map(|(&k, _)| k);
             if let Some(vk) = victim {
                 if let Some(removed) = cache.remove(&vk) {
@@ -914,6 +914,13 @@ impl TieredExpertStore {
             }
         }
 
+        // Match per-device reduction order between serial and paired
+        // forwards. Different kernels and tier assignments may still differ.
+        if seq_len == 1 {
+            gpu_jobs.sort_by_key(|job| job.1);
+            cpu_jobs.sort_by_key(|job| job.1);
+        }
+
         // Lazy host mirror: ZERO GPU->CPU PCIe DMA stall whenever all routed experts hit Tier-0 VRAM!
         let x_cpu_vec: Vec<f32> = if cpu_jobs.is_empty() {
             Vec::new()
@@ -951,8 +958,8 @@ impl TieredExpertStore {
                     }
 
                     // Prefill fast path: group by expert -> ONE batched Tensor Core GEMM per cached expert!
-                    let mut by_exp: HashMap<usize, (Arc<GpuExpert>, Vec<u32>, Vec<f32>)> =
-                        HashMap::new();
+                    let mut by_exp: BTreeMap<usize, (Arc<GpuExpert>, Vec<u32>, Vec<f32>)> =
+                        BTreeMap::new();
                     for (t, exp_idx, gpu_exp, weight) in &gpu_jobs {
                         let entry = by_exp
                             .entry(*exp_idx)
@@ -1014,7 +1021,7 @@ impl TieredExpertStore {
 
                     // Prefill: group by expert so every cold expert's 3 MiB FP8 weights are loaded ONCE
                     // across all K tokens routed to it (up to Kx less memory traffic + 4x less FP8 decode!)
-                    let mut by_exp: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+                    let mut by_exp: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
                     for &(t, exp_idx, weight) in &cpu_jobs {
                         by_exp.entry(exp_idx).or_default().push((t, weight));
                     }

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{Qwen4RootConfig, Qwen4TextConfig};
+use crate::decode::{pair_fits, Step};
 use crate::online_ttt::FastWeightAdapter;
 use crate::ple_engram::{grouped_rms_norm_1plus, PleCheckpoint, PleLayer};
 use crate::quat_memory::QuaternionEvictionMemory;
@@ -37,8 +38,19 @@ pub struct RuntimeLimits {
     pub max_new_tokens: usize,
     /// Cumulative router probability mass cutoff in `(0.0, 1.0]` (`1.0` = exact Top-8; `< 1.0` prunes tiny tail stragglers).
     pub router_mass_cutoff: f32,
-    /// Enable native 1,565-tensor `Qwen4-35B-A3B` `MTP` lossless speculative self-drafting.
+    /// Enable native 1,565-tensor `Qwen4-35B-A3B` `MTP` speculative self-drafting (experimental).
     pub enable_mtp_speculative: bool,
+    #[serde(default)]
+    pub experimental_greedy_mtp: bool,
+}
+
+const GREEDY_TEMPERATURE: f32 = 1e-4;
+
+impl RuntimeLimits {
+    pub fn paired_mtp_allowed(&self) -> bool {
+        self.enable_mtp_speculative
+            && (self.temperature > GREEDY_TEMPERATURE || self.experimental_greedy_mtp)
+    }
 }
 
 impl Default for RuntimeLimits {
@@ -53,6 +65,7 @@ impl Default for RuntimeLimits {
             max_new_tokens: 2048,
             router_mass_cutoff: 1.0,
             enable_mtp_speculative: false,
+            experimental_greedy_mtp: false,
         }
     }
 }
@@ -661,24 +674,21 @@ impl QsaFullAttentionLayer {
     }
 
     fn rollback_to_t0(&mut self) -> Result<()> {
-        if let Some(ck) = self.saved_t0.take() {
-            if let Some((k, v)) = self.kv_cache.take() {
-                let len = k.dim(2)?;
-                if ck.kv_len_t0 < len && ck.kv_len_t0 > 0 {
-                    self.kv_cache = Some((
-                        k.narrow(2, 0, ck.kv_len_t0)?,
-                        v.narrow(2, 0, ck.kv_len_t0)?,
-                    ));
-                } else {
-                    self.kv_cache = Some((k, v));
-                }
-            }
-            self.compressed_k_blocks.truncate(ck.compressed_k_len_t0);
-            self.tail_keys = ck.tail_keys_t0;
-            self.tail_cos = ck.tail_cos_t0;
-            self.tail_sin = ck.tail_sin_t0;
-            self.total_seen_tokens = ck.total_seen_t0;
-        }
+        let ck = self.saved_t0.take().context("missing QSA pair checkpoint")?;
+        let (k, v) = self.kv_cache.take().context("missing QSA pair cache")?;
+        anyhow::ensure!(
+            k.dim(2)? == ck.kv_len_t0 + 1 && v.dim(2)? == ck.kv_len_t0 + 1,
+            "inconsistent QSA pair suffix"
+        );
+        self.kv_cache = Some((
+            k.narrow(2, 0, ck.kv_len_t0)?,
+            v.narrow(2, 0, ck.kv_len_t0)?,
+        ));
+        self.compressed_k_blocks.truncate(ck.compressed_k_len_t0);
+        self.tail_keys = ck.tail_keys_t0;
+        self.tail_cos = ck.tail_cos_t0;
+        self.tail_sin = ck.tail_sin_t0;
+        self.total_seen_tokens = ck.total_seen_t0;
         Ok(())
     }
 
@@ -1032,7 +1042,7 @@ impl SharedExpertMlp {
     }
 }
 
-/// Official `Qwen4-35B-A3B` 1,565-Tensor `MTP` (`Multi-Token Prediction`) Lossless Self-Drafting Head.
+/// Official `Qwen4-35B-A3B` 1,565-Tensor `MTP` (`Multi-Token Prediction`) Experimental Self-Drafting Head.
 /// Implements exact 4-stream per-channel fusion (`Formula A`):
 ///   `mtp_in_s = RMSNorm_{1+}(hyper_s) @ fc_hidden^T + RMSNorm_{1+}(embed(tok_{t+1})) @ fc_embedding^T`
 pub struct MtpSpeculativeHead {
@@ -1477,6 +1487,7 @@ impl Qwen4HyperStreamModel {
     ) -> Result<(Vec<f32>, Vec<f32>, Option<(Vec<f32>, Tensor, Tensor)>)> {
         let t0 = Instant::now();
         let seq_len = input_ids.len();
+        anyhow::ensure!(seq_len > 0, "empty forward input");
         let h = self.cfg.hidden_size;
         let hc_h = self.cfg.hc_count * h;
 
@@ -1579,11 +1590,17 @@ impl Qwen4HyperStreamModel {
                 .combine(&hidden_states, &mlp_out, mlp_inj.as_ref().unwrap())?;
         }
 
-        // If prompt prefill (`seq_len >= 2` & `!speculative_pair`) and MTP speculative is enabled,
-        // warm MTP's causal KV cache on `(hidden_states[:, 0..seq_len-1], input_ids[1..seq_len])`!
-        if !speculative_pair && seq_len >= 2 && self.limits.enable_mtp_speculative && self.mtp_head.is_some() {
-            let pre_hyper_prefix = hidden_states.narrow(1, 0, seq_len - 1)?;
-            let _ = self.run_mtp_forward(&pre_hyper_prefix, &input_ids[1..seq_len])?;
+        // Keep the draft head aligned across serial fallbacks, end-of-budget
+        // tokens and appended prompts in a retained session. For a fresh prompt
+        // there is no hidden state preceding the first token.
+        if !speculative_pair && self.mtp_ready() {
+            if self.last_pre_mixer_hyper.is_some() {
+                self.advance_draft_head(input_ids[0])?;
+            }
+            if seq_len >= 2 {
+                let prefix = hidden_states.narrow(1, 0, seq_len - 1)?;
+                self.run_mtp_forward(&prefix, &input_ids[1..])?;
+            }
         }
         self.last_pre_mixer_hyper = Some(hidden_states.narrow(1, seq_len - 1, 1)?.reshape((1, 1, hc_h))?);
 
@@ -1734,56 +1751,64 @@ impl Qwen4HyperStreamModel {
         Ok(all_f32[(k_len - 1) * h..k_len * h].to_vec())
     }
 
-    /// Executes one decode step with optional **100% Lossless Native `MTP` Speculative Self-Drafting**!
-    /// Returns `(bonus_accepted_tokens, next_step_logits)`.
-    pub fn step_decode_auto(&mut self, committed_tok: u32) -> Result<(Vec<u32>, Vec<f32>)> {
-        if !self.limits.enable_mtp_speculative
-            || self.mtp_head.is_none()
+    pub fn is_eos(&self, token: u32) -> bool {
+        self.cfg.eos_token_id.contains(token) || matches!(token, 248044 | 248046)
+    }
+
+    // A retained chat can switch between greedy and sampling. A serial
+    // segment may have skipped the draft cache. Do not splice across that gap.
+    fn mtp_ready(&self) -> bool {
+        self.limits.paired_mtp_allowed() && self.mtp_head.as_ref().is_some_and(|head| {
+            head.mtp_pos + usize::from(self.pending_mtp_catchup.is_some())
+                == self.logical_pos.saturating_sub(1)
+        })
+    }
+
+    fn advance_draft_head(&mut self, committed_tok: u32) -> Result<Vec<f32>> {
+        let current = self.last_pre_mixer_hyper.take().context("missing MTP prefix")?;
+        if let Some((previous, token)) = self.pending_mtp_catchup.take() {
+            let pair = Tensor::cat(&[&previous, &current], 1)?;
+            self.run_mtp_forward(&pair, &[token, committed_tok])
+        } else {
+            self.run_mtp_forward(&current, &[committed_tok])
+        }
+    }
+
+    /// The target sampler owns the next token. MTP only decides which part
+    /// of a paired forward can be retained without recomputation.
+    pub fn step_decode_auto(&mut self, committed_tok: u32, allow_bonus: bool) -> Result<Step> {
+        if !allow_bonus
+            || !self.mtp_ready()
             || self.last_pre_mixer_hyper.is_none()
+            || !pair_fits(self.logical_pos, self.limits.kv_sink_tokens, self.limits.kv_window_tokens)
         {
             let (_, logits) = self.forward_tokens(&[committed_tok])?;
-            return Ok((Vec::new(), logits));
+            return Ok(Step::Serial(logits));
         }
 
         let t_step = Instant::now();
-        let cur_hyper = self.last_pre_mixer_hyper.take().unwrap();
-        let mtp_h = if let Some((prev_h, prev_tok)) = self.pending_mtp_catchup.take() {
-            let cat_h = Tensor::cat(&[&prev_h, &cur_hyper], 1)?;
-            self.run_mtp_forward(&cat_h, &[prev_tok, committed_tok])?
-        } else {
-            self.run_mtp_forward(&cur_hyper, &[committed_tok])?
-        };
+        let mtp_h = self.advance_draft_head(committed_tok)?;
         let draft_logits = self.project_logits_with_ttt(&mtp_h)?;
         let draft_g2 = sample_top_p(&draft_logits, 0.0, 1.0);
         self.mtp_drafted_steps += 1;
 
         let (_, logits_pos1, extra) = self.forward_core(&[committed_tok, draft_g2], true)?;
-        let (logits_pos0, hyper0, hyper1) = extra.unwrap();
-
-        let verified_g2 = if self.limits.temperature <= 1e-4 {
-            sample_top_p(&logits_pos0, 0.0, 1.0)
-        } else {
-            self.sample_next_token(&logits_pos0)
-        };
-        let is_eos = self.cfg.eos_token_id.contains(verified_g2)
-            || verified_g2 == 248044
-            || verified_g2 == 248046;
-
-        if verified_g2 == draft_g2 && !is_eos {
+        let (logits_pos0, hyper0, hyper1) = extra.context("missing pair logits")?;
+        let target = self.sample_next_token(&logits_pos0);
+        let step = Step::verified(draft_g2, target, self.is_eos(target), logits_pos1);
+        if matches!(step, Step::Accepted { .. }) {
             self.mtp_accepted_tokens += 1;
             self.total_tokens_generated += 2;
-            self.total_decode_ms += t_step.elapsed().as_secs_f64() * 1000.0;
             self.last_pre_mixer_hyper = Some(hyper1);
-            self.pending_mtp_catchup = Some((hyper0, verified_g2));
-            Ok((vec![verified_g2], logits_pos1))
+            self.pending_mtp_catchup = Some((hyper0, target));
         } else {
             self.rollback_second_token()?;
             self.total_tokens_generated += 1;
-            self.total_decode_ms += t_step.elapsed().as_secs_f64() * 1000.0;
             self.last_pre_mixer_hyper = Some(hyper0);
             self.pending_mtp_catchup = None;
-            Ok((Vec::new(), logits_pos0))
         }
+        self.total_decode_ms += t_step.elapsed().as_secs_f64() * 1000.0;
+        Ok(step)
     }
 
     pub fn sample_next_token(&self, logits: &[f32]) -> u32 {
@@ -1835,7 +1860,9 @@ impl Qwen4HyperStreamModel {
             },
             "mtp_speculative": {
                 "available": self.mtp_head.is_some(),
-                "enabled": self.limits.enable_mtp_speculative,
+                "requested": self.limits.enable_mtp_speculative,
+                "enabled": self.mtp_ready(),
+                "experimental_greedy_mtp": self.limits.experimental_greedy_mtp,
                 "router_mass_cutoff": self.limits.router_mass_cutoff,
                 "drafted_steps": self.mtp_drafted_steps,
                 "accepted_tokens": self.mtp_accepted_tokens,
@@ -1899,7 +1926,7 @@ pub fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32) -> u32 {
     if logits.is_empty() {
         return 0;
     }
-    if temperature <= 1e-4 {
+    if temperature <= GREEDY_TEMPERATURE {
         return logits
             .iter()
             .enumerate()
@@ -1940,3 +1967,7 @@ pub fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32) -> u32 {
     }
     0
 }
+
+#[cfg(test)]
+#[path = "mtp_cache_tests.rs"]
+mod mtp_cache_tests;

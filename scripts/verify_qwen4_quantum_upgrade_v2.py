@@ -3,7 +3,7 @@
 End-to-End Live Verification of `Qwen4-HyperStream v0.2.0` + 3-Chip 468Q IBM Quantum Upgrade
 on Official 56.034 GiB `Qwen/Qwen4-35B-A3B-FP8`:
   1. Progressive Output Efficiency Ladder (Baseline v0.1 -> v0.2 Fused PCIe/AVX2 -> +156Q Quantum
-     Coalition VRAM Pre-Warm -> +Native 1,565-Tensor `MTP` 100% Lossless Speculative Self-Drafting
+     Coalition VRAM Pre-Warm -> +Native 1,565-Tensor `MTP` Experimental Speculative Self-Drafting
      -> +Router Tail-Mass Pruning).
   2. Live Rust `Quantum-TTT v2.0` Rank-64 Information Carrying Density (`bits/token`, NLL bits,
      Top-1 concept resolution) & Zero-Forgetting Orthogonal Control (`0.000000` logit bleed).
@@ -19,14 +19,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
-import numpy as np
-from tokenizers import Tokenizer
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = REPO_DIR.parent
 MODEL_DIR = WORKSPACE_ROOT / "models" / "Qwen4-35B-A3B-FP8"
 ARTIFACTS_DIR = REPO_DIR / "verification_artifacts"
-QUANTUM_RESULTS_DIR = WORKSPACE_ROOT / "das-quantum-advantage" / "results"
 EXE = REPO_DIR / "target" / "release" / (
     "qwen4-hyperstream.exe" if os.name == "nt" else "qwen4-hyperstream"
 )
@@ -80,7 +77,40 @@ def run_bench_config(label: str, extra_args: List[str], prompt_csv: str, steps: 
     return out
 
 
+def greedy_parity(arms: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compare one actual trace. A matching trace cannot certify a distribution."""
+    from itertools import zip_longest
+
+    a, b, c = arms[:3]
+    for label, arm in zip(("A", "B", "C"), (a, b, c)):
+        ids = arm["generated_ids"]
+        if (not arm["config"].startswith(label + "_")
+                or not isinstance(ids, list)
+                or not all(type(t) is int and t >= 0 for t in ids)
+                or len(ids) != arm["decode_steps"]):
+            raise ValueError(f"unexpected order or invalid trace for arm {label}")
+
+    def divergence(left, right):
+        for pos, (x, y) in enumerate(zip_longest(left["generated_ids"], right["generated_ids"]), 1):
+            if x != y:
+                return {"position_1based": pos, "left": x, "right": y}
+        return None
+
+    ab = divergence(a, b)
+    bc = divergence(b, c)
+    exercised = c["mtp_drafted_steps"] > 0 and b["mtp_drafted_steps"] == 0
+    return {
+        "a_b_first_difference": ab,
+        "b_c_first_difference": bc,
+        "mtp_exercised": exercised,
+        "greedy_trace_passed": bool(c["generated_ids"] and exercised and ab is None and bc is None),
+    }
+
+
 def main() -> None:
+    import numpy as np
+    from tokenizers import Tokenizer
+
     tok_path = MODEL_DIR / "tokenizer-compat" / "tokenizer.json"
     if not tok_path.exists():
         tok_path = MODEL_DIR / "tokenizer.json"
@@ -94,8 +124,8 @@ def main() -> None:
 
     # Also measure Synthetic [1..8] prompt to compare directly against `3.260 tok/s` v0.1.0 baseline!
     syn_v2_full = run_bench_config(
-        "v0.2_Synthetic1to8_QuantumCoalition_MTP_Lossless",
-        ["--quantum-coalition-profile", str(COALITION_JSON), "--enable-mtp"],
+        "v0.2_Synthetic1to8_QuantumCoalition_MTP",
+        ["--quantum-coalition-profile", str(COALITION_JSON), "--enable-mtp", "--experimental-greedy-mtp"],
         "1,2,3,4,5,6,7,8",
         steps=24,
     )
@@ -108,25 +138,23 @@ def main() -> None:
         steps=24,
     )
     cfg_c = run_bench_config(
-        "C_v0.2_Plus_QuantumCoalition_Plus_Native_MTP_Lossless",
-        ["--quantum-coalition-profile", str(COALITION_JSON), "--enable-mtp"],
+        "C_v0.2_Plus_QuantumCoalition_Plus_Native_MTP",
+        ["--quantum-coalition-profile", str(COALITION_JSON), "--enable-mtp", "--experimental-greedy-mtp"],
         p_csv,
         steps=24,
     )
     cfg_d = run_bench_config(
         "D_v0.2_Plus_QuantumCoalition_MTP_Plus_MassCutoff0p88",
-        ["--quantum-coalition-profile", str(COALITION_JSON), "--enable-mtp", "--router-mass-cutoff", "0.88"],
+        ["--quantum-coalition-profile", str(COALITION_JSON), "--enable-mtp", "--experimental-greedy-mtp", "--router-mass-cutoff", "0.88"],
         p_csv,
         steps=24,
     )
 
-    # Verify 100.000% Token-Exact Lossless Speculative Parity (`Config C == Config B == Config A`)!
-    exact_ab = cfg_a["generated_ids"] == cfg_b["generated_ids"]
-    exact_bc = cfg_b["generated_ids"] == cfg_c["generated_ids"]
+    parity = greedy_parity([cfg_a, cfg_b, cfg_c])
     decoded_c = tok.decode(cfg_c["generated_ids"])
     decoded_d = tok.decode(cfg_d["generated_ids"])
-    print(f"  [Lossless Verification] A==B exact: {exact_ab} | B==C (MTP Speculative) 100% token-exact: {exact_bc}!")
-    print(f"  [Generated Text (Lossless C)]: {repr(decoded_c)}")
+    print(f"  [Greedy trace only] {parity}")
+    print(f"  [Generated Text (MTP C)]: {repr(decoded_c)}")
     print(f"  [Generated Text (MassCutoff D)]: {repr(decoded_d)}")
 
     # 2. Live Rust Execution Verification of `Quantum-TTT v2.0` Information Carrying Density & Orthogonal Zero-Bleed!
@@ -231,11 +259,10 @@ def main() -> None:
         "v02_quantum_mtp_synthetic_tok_s": syn_v2_full["decode_tok_s"],
         "synthetic_speedup_vs_v01_x": round(syn_v2_full["decode_tok_s"] / 3.260, 3),
         "natural_prompt_efficiency_ladder": [cfg_a, cfg_b, cfg_c, cfg_d],
-        "lossless_mtp_exact_token_parity_b_eq_c": exact_bc,
-        "lossless_coalition_exact_token_parity_a_eq_b": exact_ab,
-        "lossless_generated_text": decoded_c,
+        "greedy_parity": parity,
+        "mtp_generated_text": decoded_c,
         "mass_cutoff_0p88_generated_text": decoded_d,
-        "speedup_full_lossless_vs_v01_baseline_x": round(cfg_c["decode_tok_s"] / 3.260, 3),
+        "throughput_ratio_c_vs_v01_baseline_x": round(cfg_c["decode_tok_s"] / 3.260, 3),
         "speedup_mass_cutoff_vs_v01_baseline_x": round(cfg_d["decode_tok_s"] / 3.260, 3),
         "live_rust_quantum_ttt_v2_information_density": {
             "base_mean_nll_bits": round(mean_nll_base, 4),
@@ -255,17 +282,30 @@ def main() -> None:
         },
     }
 
-    out_a = ARTIFACTS_DIR / "qwen4_35b_quantum_v2_upgrade_report.json"
-    out_b = QUANTUM_RESULTS_DIR / "qwen4_35b_quantum_v2_upgrade_report.json"
+    # Keep the historical result and sibling repository intact.
+    out_a = ARTIFACTS_DIR / "qwen4_35b_quantum_v2_mtp_recheck.json"
     out_a.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-    out_b.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"[VERIFICATION COMPLETE] Speedup: 3.260 -> {cfg_c['decode_tok_s']:.3f} tok/s (lossless, {summary['speedup_full_lossless_vs_v01_baseline_x']}x) / "
+        f"[MEASUREMENT COMPLETE] Throughput: 3.260 -> {cfg_c['decode_tok_s']:.3f} tok/s (MTP, {summary['throughput_ratio_c_vs_v01_baseline_x']}x) / "
         f"{cfg_d['decode_tok_s']:.3f} tok/s (mass-cutoff, {summary['speedup_mass_cutoff_vs_v01_baseline_x']}x) | "
         f"Info Density: {density_base:.3f} -> {density_quant:.3f} bits/tok ({summary['live_rust_quantum_ttt_v2_information_density']['info_carrying_density_gain_x']}x, "
         f"Acc {acc_base}% -> {acc_quant}%, orth_bleed={orth_max_abs_diff})"
     )
 
 
+    if not parity["greedy_trace_passed"]:
+        raise SystemExit("Greedy trace disagreement or no MTP exercise. See " + str(out_a))
+
+
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Measure live performance or check an existing greedy trace.")
+    parser.add_argument("--check-greedy-report", type=Path, help="Offline check of a saved report (standard library only)")
+    args = parser.parse_args()
+    if args.check_greedy_report:
+        data = json.loads(args.check_greedy_report.read_text(encoding="utf-8-sig"))
+        verdict = greedy_parity(data["natural_prompt_efficiency_ladder"])
+        print(json.dumps(verdict, indent=2))
+        raise SystemExit(0 if verdict["greedy_trace_passed"] else 1)
     main()
